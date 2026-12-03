@@ -95,8 +95,9 @@ jobs:
             # the master mirror is tried first since the cdn has misbehaved here before, and the
             # cdn second so an outage of the master alone does not fail the job. pkg_add exits 0
             # even when a mirror is unreachable and it found nothing, so success is judged by what
-            # pkg_info reports installed rather than by its exit status
-            pkgs="cmake gmake lz4 zstd snappy pkgconf"
+            # pkg_info reports installed rather than by its exit status. pkg-config comes with the
+            # base system, which is why no package for it is listed
+            pkgs="cmake gmake lz4 zstd snappy"
             installed() {
               for p in $pkgs; do pkg_info -e "$p-*" >/dev/null || return 1; done
             }

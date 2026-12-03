@@ -953,6 +953,47 @@ void test_compaction_concurrent_merges_return_every_reference(void)
     }
 }
 
+/* a merge wider than the descriptor budget still runs. its inputs start closed and nothing else is
+ * open, so all the budget gets spent on the merge's own inputs, which stay pinned until it ends. a
+ * merge held at the reader gate could never be let through, and failed the same way on every retry
+ */
+#define CE_WIDE_INPUTS 8
+#define CE_WIDE_BUDGET (CE_WIDE_INPUTS / 2)
+void test_compaction_wider_than_fd_budget(void)
+{
+    ce_db_t db;
+    ce_db_open(&db);
+    db.fdm.max_open = CE_WIDE_BUDGET;
+
+    uint64_t inputs[CE_WIDE_INPUTS];
+    char keys[CE_WIDE_INPUTS][8];
+    for (int i = 0; i < CE_WIDE_INPUTS; i++)
+    {
+        snprintf(keys[i], sizeof(keys[i]), "k%d", i);
+        const ce_entry_t e[] = {{keys[i], "v", (uint64_t)i + 1, 0}};
+        inputs[i] = ce_flush(&db, e, 1, (uint64_t)i + 1);
+    }
+
+    /* every input's klog closed, as the reaper leaves an idle table, so each one the merge opens
+     * draws on the budget */
+    sstable_t *out[CE_WIDE_INPUTS];
+    const int n = level_set_overlapping(db.cf->levels, 1, (const uint8_t *)"a", 1,
+                                        (const uint8_t *)"z", 1, out, CE_WIDE_INPUTS);
+    ASSERT_EQ(n, CE_WIDE_INPUTS);
+    for (int i = 0; i < n; i++)
+    {
+        ASSERT_EQ(sstable_evict_klog(out[i], SSTABLE_IDLE_BASELINE + 1), 1);
+        if (sstable_unref(out[i])) sstable_close(out[i]);
+    }
+    ASSERT_EQ(fd_manager_open_count(&db.fdm, FD_LABEL_SSTABLE_KLOG), 0);
+
+    ce_compact(&db, inputs, CE_WIDE_INPUTS, 2, 1, UINT64_MAX);
+    ASSERT_EQ(level_set_count(db.cf->levels, 1), 0);
+    for (int i = 0; i < CE_WIDE_INPUTS; i++) ce_assert_read(db.cf, 2, keys[i], "v");
+
+    ce_db_close(&db);
+}
+
 int main(int argc, char **argv)
 {
     INIT_TEST_FILTER(argc, argv);
@@ -975,6 +1016,7 @@ int main(int argc, char **argv)
     RUN_TEST_HANDLE_BALANCED(test_compaction_empty_merge_carries_intervals, tests_passed);
     RUN_TEST_HANDLE_BALANCED(test_compaction_concurrent_merges_return_every_reference,
                              tests_passed);
+    RUN_TEST_HANDLE_BALANCED(test_compaction_wider_than_fd_budget, tests_passed);
     PRINT_TEST_RESULTS(tests_passed, tests_failed);
     return tests_failed > 0 ? 1 : 0;
 }

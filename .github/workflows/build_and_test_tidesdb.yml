@@ -261,7 +261,9 @@ jobs:
           path-type: inherit
           # snappy is built from source for both arches in the next step (see
           # there for why), so MSYS2's prebuilt snappy package is not installed.
-          install: ${{ matrix.arch == 'x86' && 'git mingw-w64-i686-gcc mingw-w64-i686-cmake mingw-w64-i686-make mingw-w64-i686-pkgconf mingw-w64-i686-zstd mingw-w64-i686-lz4' || 'git mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-make mingw-w64-x86_64-pkgconf mingw-w64-x86_64-zstd mingw-w64-x86_64-lz4' }}
+          # both arches build with ninja because msys2 dropped mingw-w64-i686-make
+          # from the mingw32 repo while it still ships ninja for both.
+          install: ${{ matrix.arch == 'x86' && 'git mingw-w64-i686-gcc mingw-w64-i686-cmake mingw-w64-i686-ninja mingw-w64-i686-pkgconf mingw-w64-i686-zstd mingw-w64-i686-lz4' || 'git mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf mingw-w64-x86_64-zstd mingw-w64-x86_64-lz4' }}
 
       - name: Build snappy from source (MinGW)
         if: matrix.compiler == 'mingw'
@@ -275,7 +277,7 @@ jobs:
           # C-only test exes. Building ourselves keeps both legs consistent.
           git clone --depth 1 --branch 1.2.2 https://github.com/google/snappy.git /tmp/snappy
           cd /tmp/snappy
-          cmake -S . -B build -G "MinGW Makefiles" \
+          cmake -S . -B build -G Ninja \
             -DCMAKE_INSTALL_PREFIX="$MINGW_PREFIX" \
             -DSNAPPY_BUILD_TESTS=OFF \
             -DSNAPPY_BUILD_BENCHMARKS=OFF \
@@ -431,7 +433,7 @@ jobs:
         if: matrix.compiler == 'mingw'
         shell: msys2 {0}
         run: |
-          cmake -S . -B build -G "MinGW Makefiles" \
+          cmake -S . -B build -G Ninja \
             -DTIDESDB_BUILD_TESTS=ON \
             -DTIDESDB_WITH_SANITIZER=OFF
 
@@ -656,7 +658,9 @@ jobs:
           path-type: inherit
           # snappy is built from source for both arches in the next step (see
           # there for why), so MSYS2's prebuilt snappy package is not installed.
-          install: ${{ matrix.arch == 'x86' && 'git mingw-w64-i686-gcc mingw-w64-i686-cmake mingw-w64-i686-make mingw-w64-i686-pkgconf mingw-w64-i686-zstd mingw-w64-i686-lz4' || 'git mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-make mingw-w64-x86_64-pkgconf mingw-w64-x86_64-zstd mingw-w64-x86_64-lz4' }}
+          # both arches build with ninja because msys2 dropped mingw-w64-i686-make
+          # from the mingw32 repo while it still ships ninja for both.
+          install: ${{ matrix.arch == 'x86' && 'git mingw-w64-i686-gcc mingw-w64-i686-cmake mingw-w64-i686-ninja mingw-w64-i686-pkgconf mingw-w64-i686-zstd mingw-w64-i686-lz4' || 'git mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf mingw-w64-x86_64-zstd mingw-w64-x86_64-lz4' }}
 
       - name: Build snappy from source (MinGW)
         if: matrix.compiler == 'mingw'
@@ -670,7 +674,7 @@ jobs:
           # C-only test exes. Building ourselves keeps both legs consistent.
           git clone --depth 1 --branch 1.2.2 https://github.com/google/snappy.git /tmp/snappy
           cd /tmp/snappy
-          cmake -S . -B build -G "MinGW Makefiles" \
+          cmake -S . -B build -G Ninja \
             -DCMAKE_INSTALL_PREFIX="$MINGW_PREFIX" \
             -DSNAPPY_BUILD_TESTS=OFF \
             -DSNAPPY_BUILD_BENCHMARKS=OFF \
@@ -682,7 +686,7 @@ jobs:
         if: matrix.compiler == 'mingw'
         shell: msys2 {0}
         run: |
-          cmake -S . -B build -G "MinGW Makefiles" -DTIDESDB_WITH_SANITIZER=OFF
+          cmake -S . -B build -G Ninja -DTIDESDB_WITH_SANITIZER=OFF
           cmake --build build --config Release
 
       - name: Build TidesDB

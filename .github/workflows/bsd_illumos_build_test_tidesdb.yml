@@ -92,8 +92,27 @@ jobs:
           sync: rsync
           copyback: false
           prepare: |
-            export PKG_PATH=http://ftp.openbsd.org/pub/OpenBSD/7.8/packages/amd64/
-            pkg_add cmake gmake lz4 zstd snappy pkgconf
+            # the master mirror is tried first since the cdn has misbehaved here before, and the
+            # cdn second so an outage of the master alone does not fail the job. pkg_add exits 0
+            # even when a mirror is unreachable and it found nothing, so success is judged by what
+            # pkg_info reports installed rather than by its exit status. pkg-config comes with the
+            # base system, which is why no package for it is listed
+            pkgs="cmake gmake lz4 zstd snappy"
+            installed() {
+              for p in $pkgs; do pkg_info -e "$p-*" >/dev/null || return 1; done
+            }
+            pkg_dir=pub/OpenBSD/7.8/packages/amd64/
+            ok=0
+            for base in "http://ftp.openbsd.org/$pkg_dir" "https://cdn.openbsd.org/$pkg_dir"; do
+              export PKG_PATH="$base"
+              for i in 1 2 3; do
+                pkg_add $pkgs
+                if installed; then ok=1; break; fi
+                echo "pkg_add from $base attempt $i failed, retrying in $((i*10))s"; sleep $((i*10))
+              done
+              [ "$ok" = 1 ] && break
+            done
+            [ "$ok" = 1 ] || { echo "all mirrors failed to provide packages"; exit 1; }
           run: |
             echo "*=====================================*"
             echo " System Information"

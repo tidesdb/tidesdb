@@ -421,6 +421,20 @@ const range_tombstone_set_t *sstable_iter_intervals(const sstable_iter_t *it);
 int sstable_iter_new(sstable_t *sst, int use_cache, sstable_iter_t **out);
 
 /**
+ * sstable_iter_new_merge
+ * open a cursor over a compaction input, uncached like any bulk scan and not held at the reader fd
+ * budget. a merge pins all of its inputs at once, so a job wider than the budget could never be
+ * admitted and would fail forever. it may run over the budget by its own input count instead, which
+ * is short-lived because the inputs are superseded at commit and their descriptors close with them.
+ * the process ceiling still holds, since the klog open retries EMFILE through the reaper
+ * @param sst the input sstable, referenced by the caller for the cursor's lifetime
+ * @param out the cursor on success, owned by the caller and freed by sstable_iter_free
+ * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS, TDB_ERR_BUSY when unable to pin the klog, TDB_ERR_IO,
+ *         or TDB_ERR_MEMORY
+ */
+int sstable_iter_new_merge(sstable_t *sst, sstable_iter_t **out);
+
+/**
  * sstable_iter_seek
  * position the cursor at the first key greater than or equal to the search key
  * @param it the cursor

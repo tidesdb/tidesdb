@@ -383,12 +383,23 @@ static int64_t sstable_iter_now(const sstable_iter_t *it)
     return sstable_clock_read(it->now);
 }
 
-int sstable_iter_new(sstable_t *sst, const int use_cache, sstable_iter_t **out)
+/**
+ * sstable_iter_open
+ * open a cursor over the sstable, asking the reader gate first only when gated is set
+ * @param sst the sstable
+ * @param use_cache non-zero to read node blocks through the node cache
+ * @param gated non-zero to wait at the reader fd budget before opening a closed klog
+ * @param out the cursor on success
+ * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS, TDB_ERR_BUSY, TDB_ERR_IO, or TDB_ERR_MEMORY
+ */
+static int sstable_iter_open(sstable_t *sst, const int use_cache, const int gated,
+                             sstable_iter_t **out)
 {
     if (!sst || !out) return TDB_ERR_INVALID_ARGS;
 
     const int already_open = atomic_load_explicit(&sst->klog_bm, memory_order_acquire) != NULL;
-    if (sst->fdm && !fd_manager_reader_budget_ok(sst->fdm, already_open)) return TDB_ERR_BUSY;
+    if (gated && sst->fdm && !fd_manager_reader_budget_ok(sst->fdm, already_open))
+        return TDB_ERR_BUSY;
 
     sstable_iter_t *it = calloc(1, sizeof(*it));
     if (!it) return TDB_ERR_MEMORY;
@@ -420,6 +431,19 @@ int sstable_iter_new(sstable_t *sst, const int use_cache, sstable_iter_t **out)
 
     *out = it;
     return TDB_SUCCESS;
+}
+
+int sstable_iter_new(sstable_t *sst, const int use_cache, sstable_iter_t **out)
+{
+    return sstable_iter_open(sst, use_cache, 1, out);
+}
+
+int sstable_iter_new_merge(sstable_t *sst, sstable_iter_t **out)
+{
+    /* the gate waits for the reaper to close idle klogs, and a merge holds every one of its inputs
+     * pinned until it ends. once those inputs alone fill the budget nothing is left idle to close,
+     * so the wait could only time out and the job would fail the same way on every retry */
+    return sstable_iter_open(sst, 0, 0, out);
 }
 
 int sstable_iter_seek(sstable_iter_t *it, const uint8_t *key, size_t key_size)

@@ -552,10 +552,8 @@ static int ce_merge_inputs(const compaction_ctx_t *cx, const compaction_job_t *j
     int rc = TDB_SUCCESS;
     for (int i = 0; i < n_inputs && rc == TDB_SUCCESS; i++)
     {
-        if (sstable_iter_new(inputs[i], 0, &iters[i]) != TDB_SUCCESS) /* bypass the cache */
-            rc = TDB_ERR_IO;
-        else
-            sstable_merge_source(iters[i], &sources[i]);
+        rc = sstable_iter_new_merge(inputs[i], &iters[i]);
+        if (rc == TDB_SUCCESS) sstable_merge_source(iters[i], &sources[i]);
     }
 
     merge_iter_t *merge = NULL;

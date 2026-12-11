@@ -903,6 +903,270 @@ void test_txn_api_wide_commit_never_conflicts_with_itself(void)
     (void)remove_directory(TXNAPI_DB_DIR);
 }
 
+static tidesdb_txn_t *txnapi_begin_snapshot(tidesdb_t *db)
+{
+    tidesdb_txn_t *txn = NULL;
+    ASSERT_EQ(tidesdb_txn_begin_with_isolation(db, TDB_ISOLATION_SNAPSHOT, &txn), TDB_SUCCESS);
+    return txn;
+}
+
+static void txnapi_txn_put(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const char *key,
+                           const char *val)
+{
+    ASSERT_EQ(tidesdb_txn_put(txn, cf, (const uint8_t *)key, strlen(key), (const uint8_t *)val,
+                              strlen(val), -1),
+              TDB_SUCCESS);
+}
+
+static uint64_t txnapi_latest(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const char *key,
+                              const char *want)
+{
+    uint8_t *value = NULL;
+    size_t value_size = 0;
+    uint64_t seq = 0;
+    ASSERT_EQ(tidesdb_txn_get_latest(txn, cf, (const uint8_t *)key, strlen(key), &value,
+                                     &value_size, &seq),
+              TDB_SUCCESS);
+    ASSERT_TRUE(value_size == strlen(want) && memcmp(value, want, value_size) == 0);
+    free(value);
+    ASSERT_TRUE(seq > 0);
+    return seq;
+}
+
+static tidesdb_t *txnapi_fresh_snapshot(tidesdb_column_family_t **cf)
+{
+    (void)remove_directory(TXNAPI_DB_DIR);
+    static char db_path[] = TXNAPI_DB_DIR;
+    tidesdb_t *db = txnapi_open(db_path);
+    *cf = txnapi_make_cf(db, TXNAPI_CF, TDB_ISOLATION_SNAPSHOT);
+    return db;
+}
+
+static void txnapi_done(tidesdb_t *db)
+{
+    ASSERT_EQ(tidesdb_close(db), TDB_SUCCESS);
+    (void)remove_directory(TXNAPI_DB_DIR);
+}
+
+void test_txn_write_base_lets_a_write_based_on_the_latest_read_commit(void)
+{
+    tidesdb_column_family_t *cf = NULL;
+    tidesdb_t *db = txnapi_fresh_snapshot(&cf);
+    txnapi_put(db, cf, "row", "v1");
+
+    for (int based = 0; based <= 1; based++)
+    {
+        tidesdb_txn_t *txn = txnapi_begin_snapshot(db);
+        txnapi_txn_put(txn, cf, "other", "x");
+        txnapi_put(db, cf, "row", based ? "v3" : "v2");
+
+        uint8_t *value = NULL;
+        size_t value_size = 0;
+        ASSERT_EQ(tidesdb_txn_get(txn, cf, (const uint8_t *)"row", 3, &value, &value_size),
+                  TDB_SUCCESS);
+        ASSERT_TRUE(value_size == 2 && memcmp(value, based ? "v2" : "v1", 2) == 0);
+        free(value);
+
+        const uint64_t seq = txnapi_latest(txn, cf, "row", based ? "v3" : "v2");
+        txnapi_txn_put(txn, cf, "row", "mine");
+        if (based)
+            ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"row", 3, seq),
+                      TDB_SUCCESS);
+        ASSERT_EQ(tidesdb_txn_commit(txn), based ? TDB_SUCCESS : TDB_ERR_CONFLICT);
+        tidesdb_txn_free(txn);
+    }
+    txnapi_done(db);
+}
+
+void test_txn_write_base_still_conflicts_with_a_later_commit(void)
+{
+    tidesdb_column_family_t *cf = NULL;
+    tidesdb_t *db = txnapi_fresh_snapshot(&cf);
+    txnapi_put(db, cf, "row", "v1");
+
+    for (int order = 0; order <= 1; order++)
+    {
+        tidesdb_txn_t *txn = txnapi_begin_snapshot(db);
+        const uint64_t first = txnapi_latest(txn, cf, "row", order ? "v2" : "v1");
+        txnapi_put(db, cf, "row", order ? "v3" : "v2"); /* ignores the caller's lock */
+        const uint64_t second = txnapi_latest(txn, cf, "row", order ? "v3" : "v2");
+        ASSERT_TRUE(second > first);
+
+        txnapi_txn_put(txn, cf, "row", "mine");
+        const uint64_t a = order ? second : first, b = order ? first : second;
+        ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"row", 3, a), TDB_SUCCESS);
+        ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"row", 3, b), TDB_SUCCESS);
+        ASSERT_EQ(tidesdb_txn_commit(txn), TDB_ERR_CONFLICT);
+        tidesdb_txn_free(txn);
+    }
+    txnapi_done(db);
+}
+
+void test_txn_write_base_covers_a_key_written_beside_the_based_one(void)
+{
+    tidesdb_column_family_t *cf = NULL;
+    tidesdb_t *db = txnapi_fresh_snapshot(&cf);
+    txnapi_put(db, cf, "row", "v1");
+    txnapi_put(db, cf, "idx-v1", "");
+
+    for (int based = 0; based <= 1; based++)
+    {
+        tidesdb_txn_t *txn = txnapi_begin_snapshot(db);
+        txnapi_txn_put(txn, cf, "other", "x");
+
+        tidesdb_txn_t *peer = NULL;
+        ASSERT_EQ(tidesdb_txn_begin(db, &peer), TDB_SUCCESS);
+        const char *from = based ? "idx-v2" : "idx-v1";
+        const char *to = based ? "idx-v3" : "idx-v2";
+        ASSERT_EQ(tidesdb_txn_delete(peer, cf, (const uint8_t *)from, strlen(from)), TDB_SUCCESS);
+        txnapi_txn_put(peer, cf, to, "");
+        txnapi_txn_put(peer, cf, "row", based ? "v3" : "v2");
+        ASSERT_EQ(tidesdb_txn_commit(peer), TDB_SUCCESS);
+        tidesdb_txn_free(peer);
+
+        const uint64_t seq = txnapi_latest(txn, cf, "row", based ? "v3" : "v2");
+        ASSERT_EQ(tidesdb_txn_delete(txn, cf, (const uint8_t *)to, strlen(to)), TDB_SUCCESS);
+        txnapi_txn_put(txn, cf, based ? "idx-v4" : "idx-v3", "");
+        txnapi_txn_put(txn, cf, "row", based ? "v4" : "v3");
+        ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"row", 3, seq), TDB_SUCCESS);
+        if (based)
+            ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)to, strlen(to), seq),
+                      TDB_SUCCESS);
+        ASSERT_EQ(tidesdb_txn_commit(txn), based ? TDB_SUCCESS : TDB_ERR_CONFLICT);
+        tidesdb_txn_free(txn);
+    }
+
+    /* a base above what has committed is refused */
+    tidesdb_txn_t *txn = txnapi_begin_snapshot(db);
+    ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"row", 3, UINT64_MAX),
+              TDB_ERR_INVALID_ARGS);
+    ASSERT_EQ(tidesdb_txn_rollback(txn), TDB_SUCCESS);
+    tidesdb_txn_free(txn);
+    txnapi_done(db);
+}
+
+void test_txn_write_base_is_dropped_with_the_write_a_savepoint_discards(void)
+{
+    tidesdb_column_family_t *cf = NULL;
+    tidesdb_t *db = txnapi_fresh_snapshot(&cf);
+    txnapi_put(db, cf, "row", "v1");
+    txnapi_put(db, cf, "kept", "k1");
+
+    tidesdb_txn_t *txn = txnapi_begin_snapshot(db);
+    txnapi_put(db, cf, "row", "v2");
+    txnapi_put(db, cf, "kept", "k2");
+
+    const uint64_t kseq = txnapi_latest(txn, cf, "kept", "k2");
+    txnapi_txn_put(txn, cf, "kept", "mine");
+    ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"kept", 4, kseq), TDB_SUCCESS);
+
+    ASSERT_EQ(tidesdb_txn_savepoint(txn, "sp"), TDB_SUCCESS);
+    const uint64_t seq = txnapi_latest(txn, cf, "row", "v2");
+    txnapi_txn_put(txn, cf, "row", "based");
+    ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"row", 3, seq), TDB_SUCCESS);
+    ASSERT_EQ(tidesdb_txn_rollback_to_savepoint(txn, "sp"), TDB_SUCCESS);
+
+    txnapi_txn_put(txn, cf, "row", "from-v1");
+    ASSERT_EQ(tidesdb_txn_commit(txn), TDB_ERR_CONFLICT);
+    tidesdb_txn_free(txn);
+
+    /* an unbased write before the savepoint must not keep a base noted after it */
+    txn = txnapi_begin_snapshot(db);
+    txnapi_txn_put(txn, cf, "row", "from-snapshot");
+    ASSERT_EQ(tidesdb_txn_savepoint(txn, "sp"), TDB_SUCCESS);
+    txnapi_put(db, cf, "row", "v3");
+    const uint64_t later = txnapi_latest(txn, cf, "kept", "k2");
+    txnapi_txn_put(txn, cf, "row", "again");
+    ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"row", 3, later), TDB_SUCCESS);
+    ASSERT_EQ(tidesdb_txn_rollback_to_savepoint(txn, "sp"), TDB_SUCCESS);
+    ASSERT_EQ(tidesdb_txn_commit(txn), TDB_ERR_CONFLICT);
+    tidesdb_txn_free(txn);
+
+    txn = txnapi_begin_snapshot(db);
+    txnapi_put(db, cf, "kept", "k3");
+    const uint64_t k3 = txnapi_latest(txn, cf, "kept", "k3");
+    txnapi_txn_put(txn, cf, "kept", "mine");
+    ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"kept", 4, k3), TDB_SUCCESS);
+    ASSERT_EQ(tidesdb_txn_savepoint(txn, "sp"), TDB_SUCCESS);
+    txnapi_txn_put(txn, cf, "x", "y");
+    ASSERT_EQ(tidesdb_txn_rollback_to_savepoint(txn, "sp"), TDB_SUCCESS);
+    ASSERT_EQ(tidesdb_txn_commit(txn), TDB_SUCCESS);
+    tidesdb_txn_free(txn);
+    txnapi_done(db);
+}
+
+void test_txn_get_latest_on_deleted_key_own_write_and_below_snapshot(void)
+{
+    tidesdb_column_family_t *cf = NULL;
+    tidesdb_t *db = txnapi_fresh_snapshot(&cf);
+    txnapi_put(db, cf, "row", "v1");
+
+    tidesdb_txn_t *txn = txnapi_begin_snapshot(db);
+    tidesdb_txn_t *peer = NULL;
+    ASSERT_EQ(tidesdb_txn_begin(db, &peer), TDB_SUCCESS);
+    ASSERT_EQ(tidesdb_txn_delete(peer, cf, (const uint8_t *)"row", 3), TDB_SUCCESS);
+    ASSERT_EQ(tidesdb_txn_commit(peer), TDB_SUCCESS);
+    tidesdb_txn_free(peer);
+
+    uint8_t *value = NULL;
+    size_t value_size = 0;
+    uint64_t seq = 0;
+    ASSERT_EQ(tidesdb_txn_get_latest(txn, cf, (const uint8_t *)"row", 3, &value, &value_size, &seq),
+              TDB_ERR_NOT_FOUND);
+    ASSERT_TRUE(seq > 0);
+    txnapi_txn_put(txn, cf, "row", "again");
+    ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"row", 3, seq), TDB_SUCCESS);
+    uint64_t own = 0;
+    ASSERT_EQ(tidesdb_txn_get_latest(txn, cf, (const uint8_t *)"row", 3, &value, &value_size, &own),
+              TDB_SUCCESS);
+    ASSERT_TRUE(value_size == 5 && memcmp(value, "again", 5) == 0);
+    free(value);
+    ASSERT_EQ(own, seq);
+    ASSERT_EQ(tidesdb_txn_commit(txn), TDB_SUCCESS);
+    tidesdb_txn_free(txn);
+    ASSERT_EQ(txnapi_get(db, cf, "row"), TDB_SUCCESS);
+
+    ASSERT_EQ(tidesdb_txn_begin_with_isolation(db, TDB_ISOLATION_READ_COMMITTED, &txn),
+              TDB_SUCCESS);
+    seq = 1;
+    ASSERT_EQ(tidesdb_txn_get_latest(txn, cf, (const uint8_t *)"row", 3, &value, &value_size, &seq),
+              TDB_SUCCESS);
+    free(value);
+    ASSERT_EQ(seq, 0u);
+    ASSERT_EQ(tidesdb_txn_rollback(txn), TDB_SUCCESS);
+    tidesdb_txn_free(txn);
+    txnapi_done(db);
+}
+
+void test_txn_write_base_is_held_to_the_first_latest_read(void)
+{
+    tidesdb_column_family_t *cf = NULL;
+    tidesdb_t *db = txnapi_fresh_snapshot(&cf);
+    txnapi_put(db, cf, "row", "v1");
+
+    tidesdb_txn_t *txn = txnapi_begin_snapshot(db);
+    txnapi_txn_put(txn, cf, "other", "x");
+    txnapi_put(db, cf, "row", "v2");
+    (void)txnapi_latest(txn, cf, "row", "v2");
+    txnapi_put(db, cf, "row", "v3"); /* ignores the caller's lock */
+    const uint64_t second = txnapi_latest(txn, cf, "row", "v3");
+    txnapi_txn_put(txn, cf, "row", "mine");
+    ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"row", 3, second), TDB_SUCCESS);
+    ASSERT_EQ(tidesdb_txn_commit(txn), TDB_ERR_CONFLICT);
+    tidesdb_txn_free(txn);
+
+    txn = txnapi_begin_snapshot(db);
+    txnapi_txn_put(txn, cf, "other", "y");
+    txnapi_put(db, cf, "row", "v4");
+    (void)txnapi_latest(txn, cf, "row", "v4");
+    const uint64_t again = txnapi_latest(txn, cf, "row", "v4");
+    txnapi_txn_put(txn, cf, "row", "mine");
+    ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)"row", 3, again), TDB_SUCCESS);
+    ASSERT_EQ(tidesdb_txn_commit(txn), TDB_SUCCESS);
+    tidesdb_txn_free(txn);
+    txnapi_done(db);
+}
+
 int main(int argc, char **argv)
 {
     INIT_TEST_FILTER(argc, argv);
@@ -924,6 +1188,12 @@ int main(int argc, char **argv)
     RUN_TEST(test_txn_api_wide_commit_never_conflicts_with_itself, tests_passed);
     RUN_TEST(test_txn_api_batch_is_atomic_to_readers, tests_passed);
     RUN_TEST(test_txn_api_stats_count_commits_and_conflicts, tests_passed);
+    RUN_TEST(test_txn_write_base_lets_a_write_based_on_the_latest_read_commit, tests_passed);
+    RUN_TEST(test_txn_write_base_still_conflicts_with_a_later_commit, tests_passed);
+    RUN_TEST(test_txn_write_base_covers_a_key_written_beside_the_based_one, tests_passed);
+    RUN_TEST(test_txn_write_base_is_dropped_with_the_write_a_savepoint_discards, tests_passed);
+    RUN_TEST(test_txn_get_latest_on_deleted_key_own_write_and_below_snapshot, tests_passed);
+    RUN_TEST(test_txn_write_base_is_held_to_the_first_latest_read, tests_passed);
     PRINT_TEST_RESULTS(tests_passed, tests_failed);
     return tests_failed > 0 ? 1 : 0;
 }

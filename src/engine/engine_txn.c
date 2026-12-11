@@ -483,6 +483,21 @@ int engine_txn_contains(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *key, size_t
                             ENGINE_NUM_SOURCES);
 }
 
+int engine_txn_get_latest(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *key, size_t key_size,
+                          uint8_t **value, size_t *value_size, uint64_t *seq)
+{
+    if (!txn || !cf) return TDB_ERR_INVALID_ARGS;
+    return tdb_txn_get_latest(txn->inner, (uint32_t)cf->cf_id, key, key_size, txn->db->sources,
+                              ENGINE_NUM_SOURCES, value, value_size, seq);
+}
+
+int engine_txn_set_write_base(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *key, size_t key_size,
+                              uint64_t base)
+{
+    if (!txn || !cf) return TDB_ERR_INVALID_ARGS;
+    return tdb_txn_set_write_base(txn->inner, (uint32_t)cf->cf_id, key, key_size, base);
+}
+
 int engine_txn_get_notrack(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *key, size_t key_size,
                            uint8_t **value, size_t *value_size)
 {

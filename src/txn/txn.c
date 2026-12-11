@@ -148,10 +148,13 @@ void tdb_txn_free(tdb_txn_t *txn)
     free(txn->prepared_entries); /* an abandoned in-doubt txn still owns these */
     free(txn->xid);
     tidesdb_writeset_free(txn->writeset);
+    tidesdb_writeset_free(txn->bases);
+    tidesdb_writeset_free(txn->read_marks);
     tidesdb_readset_free(txn->readset);
     for (int i = 0; i < txn->num_sp; i++) free(txn->sp_names[i]);
     free(txn->sp_names);
     free(txn->sp_counts);
+    free(txn->sp_base_counts);
     free(txn);
 }
 
@@ -501,6 +504,114 @@ int tdb_txn_record_scan(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *lo, si
         atomic_load_explicit(&txn->snapshot_seq, memory_order_acquire));
 }
 
+static int txn_seq_lookup(const tidesdb_writeset_t *set, uint32_t cf_index, const uint8_t *key,
+                          size_t key_size, uint64_t *seq)
+{
+    if (!set) return 0;
+    tidesdb_writeset_op_t op;
+    if (!tidesdb_writeset_lookup(set, cf_index, key, key_size, &op) ||
+        op.value_size != sizeof(*seq))
+        return 0;
+    memcpy(seq, op.value, sizeof(*seq));
+    return 1;
+}
+
+/* store seq for a key unless a lower one is stored */
+static int txn_seq_keep_lowest(tidesdb_writeset_t **set, uint32_t cf_index, const uint8_t *key,
+                               size_t key_size, uint64_t seq)
+{
+    uint64_t held = 0;
+    if (txn_seq_lookup(*set, cf_index, key, key_size, &held) && held <= seq) return TDB_SUCCESS;
+    if (!*set)
+    {
+        *set = tidesdb_writeset_create();
+        if (!*set) return TDB_ERR_MEMORY;
+    }
+    return tidesdb_writeset_put(*set, cf_index, key, key_size, (const uint8_t *)&seq, sizeof(seq),
+                                -1, 0);
+}
+
+uint64_t txn_write_floor(const tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key,
+                         size_t key_size)
+{
+    const uint64_t snapshot = atomic_load_explicit(&txn->snapshot_seq, memory_order_acquire);
+    uint64_t base = 0;
+    if (txn_seq_lookup(txn->bases, cf_index, key, key_size, &base) && base > snapshot) return base;
+    return snapshot;
+}
+
+int tdb_txn_get_latest(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_t key_size,
+                       const tidesdb_source_t *sources, int num_sources, uint8_t **value,
+                       size_t *value_size, uint64_t *seq)
+{
+    if (!key || key_size == 0 || !value || !value_size) return TDB_ERR_INVALID_ARGS;
+    const int active = txn_require_active(txn);
+    if (active != TDB_SUCCESS) return active;
+
+    /* below snapshot writes are not validated and an ordinary read returns the latest */
+    if (txn->isolation < TDB_ISOLATION_SNAPSHOT)
+    {
+        if (seq) *seq = 0;
+        return txn_get_impl(txn, cf_index, key, key_size, sources, num_sources, value, value_size,
+                            NULL, 1);
+    }
+
+    /* own write: hand out the floor that write is already checked from */
+    tidesdb_writeset_op_t own;
+    if (tidesdb_writeset_lookup(txn->writeset, cf_index, key, key_size, &own))
+    {
+        if (seq) *seq = txn_write_floor(txn, cf_index, key, key_size);
+        return txn_get_impl(txn, cf_index, key, key_size, sources, num_sources, value, value_size,
+                            NULL, 1);
+    }
+
+    /* the transaction's snapshot holds the reclamation floor, so this version stays readable */
+    const uint64_t latest = tidesdb_mvcc_visible_seq(txn->clock);
+    const int rc = txn_get_store(txn, cf_index, key, key_size, sources, num_sources, latest, value,
+                                 value_size, NULL, 1);
+    if (rc != TDB_SUCCESS && rc != TDB_ERR_NOT_FOUND) return rc;
+
+    /* keep the first latest read: a writer that ignored the caller's lock and committed before a
+     * second read must still conflict */
+    const int mrc = txn_seq_keep_lowest(&txn->read_marks, cf_index, key, key_size, latest);
+    if (mrc != TDB_SUCCESS)
+    {
+        if (rc == TDB_SUCCESS)
+        {
+            free(*value);
+            *value = NULL;
+            *value_size = 0;
+        }
+        return mrc;
+    }
+    if (seq) *seq = latest;
+    return rc;
+}
+
+int tdb_txn_set_write_base(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_t key_size,
+                           uint64_t base)
+{
+    if (!key || key_size == 0) return TDB_ERR_INVALID_ARGS;
+    const int active = txn_require_active(txn);
+    if (active != TDB_SUCCESS) return active;
+    if (txn->isolation < TDB_ISOLATION_SNAPSHOT) return TDB_SUCCESS;
+    if (base > tidesdb_mvcc_visible_seq(txn->clock)) return TDB_ERR_INVALID_ARGS;
+    const uint64_t snapshot = atomic_load_explicit(&txn->snapshot_seq, memory_order_acquire);
+    uint64_t first = 0;
+    if (txn_seq_lookup(txn->read_marks, cf_index, key, key_size, &first) && first < base)
+        base = first;
+    /* noted even at the snapshot, so a later higher base cannot raise the floor */
+    const int rc = txn_seq_keep_lowest(&txn->bases, cf_index, key, key_size,
+                                       base > snapshot ? base : snapshot);
+    if (rc != TDB_SUCCESS)
+    {
+        /* a higher base left in force would excuse commits this write did not see */
+        txn->state = TDB_TXN_ABORTED;
+        txn_leave_registry(txn);
+    }
+    return rc;
+}
+
 int tdb_txn_get_notrack(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_t key_size,
                         const tidesdb_source_t *sources, int num_sources, uint8_t **value,
                         size_t *value_size)
@@ -551,12 +662,14 @@ int tdb_txn_savepoint(tdb_txn_t *txn, const char *name)
     if (active != TDB_SUCCESS) return active;
 
     const int count = tidesdb_writeset_count(txn->writeset);
+    const int base_count = tidesdb_writeset_count(txn->bases);
 
     /* an existing name re-marks its position at the current write-set count */
     const int existing = txn_savepoint_index(txn, name);
     if (existing >= 0)
     {
         txn->sp_counts[existing] = count;
+        txn->sp_base_counts[existing] = base_count;
         return TDB_SUCCESS;
     }
 
@@ -569,6 +682,9 @@ int tdb_txn_savepoint(tdb_txn_t *txn, const char *name)
         int *grown_counts = realloc(txn->sp_counts, (size_t)new_cap * sizeof(*grown_counts));
         if (!grown_counts) return TDB_ERR_MEMORY;
         txn->sp_counts = grown_counts;
+        int *grown_bases = realloc(txn->sp_base_counts, (size_t)new_cap * sizeof(*grown_bases));
+        if (!grown_bases) return TDB_ERR_MEMORY;
+        txn->sp_base_counts = grown_bases;
         txn->sp_cap = new_cap;
     }
 
@@ -576,6 +692,7 @@ int tdb_txn_savepoint(tdb_txn_t *txn, const char *name)
     if (!copy) return TDB_ERR_MEMORY;
     txn->sp_names[txn->num_sp] = copy;
     txn->sp_counts[txn->num_sp] = count;
+    txn->sp_base_counts[txn->num_sp] = base_count;
     txn->num_sp++;
     return TDB_SUCCESS;
 }
@@ -591,7 +708,10 @@ int tdb_txn_rollback_to_savepoint(tdb_txn_t *txn, const char *name)
 
     /* a set that could not be rebuilt whole after the truncation is not one this transaction may go
      * on reading through, so the transaction ends here rather than read past its own writes */
-    if (tidesdb_writeset_truncate(txn->writeset, txn->sp_counts[idx]) != TDB_SUCCESS)
+    /* bases go with the writes they were noted for */
+    if (tidesdb_writeset_truncate(txn->writeset, txn->sp_counts[idx]) != TDB_SUCCESS ||
+        (txn->bases &&
+         tidesdb_writeset_truncate(txn->bases, txn->sp_base_counts[idx]) != TDB_SUCCESS))
     {
         txn->state = TDB_TXN_ABORTED;
         txn_leave_registry(txn);
@@ -619,6 +739,7 @@ int tdb_txn_release_savepoint(tdb_txn_t *txn, const char *name)
     {
         txn->sp_names[i] = txn->sp_names[i + 1];
         txn->sp_counts[i] = txn->sp_counts[i + 1];
+        txn->sp_base_counts[i] = txn->sp_base_counts[i + 1];
     }
     txn->num_sp--;
     return TDB_SUCCESS;
@@ -639,7 +760,13 @@ int tdb_txn_pin_snapshot(tdb_txn_t *txn, const uint64_t seq)
     if (!txn || txn->isolation < TDB_ISOLATION_REPEATABLE_READ) return TDB_ERR_INVALID_ARGS;
 
     if (seq < atomic_load_explicit(&txn->snapshot_seq, memory_order_acquire))
+    {
         atomic_store_explicit(&txn->snapshot_seq, seq, memory_order_release);
+        /* bases may sit above the new snapshot; dropping them only makes the check stricter */
+        tidesdb_writeset_free(txn->bases);
+        txn->bases = NULL;
+        for (int i = 0; i < txn->num_sp; i++) txn->sp_base_counts[i] = 0;
+    }
     return TDB_SUCCESS;
 }
 
@@ -661,5 +788,6 @@ tidesdb_writeset_t *tdb_txn_writeset(tdb_txn_t *txn)
 int64_t tdb_txn_mem_bytes(const tdb_txn_t *txn)
 {
     if (!txn) return 0;
-    return tidesdb_writeset_mem_bytes(txn->writeset) + tidesdb_readset_mem_bytes(txn->readset);
+    return tidesdb_writeset_mem_bytes(txn->writeset) + tidesdb_writeset_mem_bytes(txn->bases) +
+           tidesdb_writeset_mem_bytes(txn->read_marks) + tidesdb_readset_mem_bytes(txn->readset);
 }

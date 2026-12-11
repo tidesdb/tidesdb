@@ -451,6 +451,21 @@ void tidesdb_iter_free(tidesdb_iter_t *iter)
     engine_iter_free(iter);
 }
 
+int tidesdb_txn_get_latest(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uint8_t *key,
+                           size_t key_size, uint8_t **value, size_t *value_size, uint64_t *seq)
+{
+    if (!txn || !cf) return TDB_ERR_INVALID_ARGS;
+    return tdb_public_rc(
+        engine_txn_get_latest(txn, (cf_t *)cf, key, key_size, value, value_size, seq));
+}
+
+int tidesdb_txn_set_write_base(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uint8_t *key,
+                               size_t key_size, uint64_t base)
+{
+    if (!txn || !cf) return TDB_ERR_INVALID_ARGS;
+    return tdb_public_rc(engine_txn_set_write_base(txn, (cf_t *)cf, key, key_size, base));
+}
+
 int tidesdb_txn_get_notrack(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uint8_t *key,
                             size_t key_size, uint8_t **value, size_t *value_size)
 {

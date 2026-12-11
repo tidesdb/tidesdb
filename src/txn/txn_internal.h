@@ -78,12 +78,17 @@ struct tdb_txn
     uint8_t *xid;
     size_t xid_size;
     tidesdb_writeset_t *writeset;
+    /* per-key 8-byte sequences, NULL until first used: the write base of each key, and the first
+     * tdb_txn_get_latest of each key, which caps its base */
+    tidesdb_writeset_t *bases;
+    tidesdb_writeset_t *read_marks;
     tidesdb_readset_t *readset;
     tidesdb_txn_registry_t *registry;
     int registry_shard;
     int registry_index;
     char **sp_names;
     int *sp_counts;
+    int *sp_base_counts; /* count of bases at each savepoint, parallel to sp_counts */
     int num_sp;
     int sp_cap;
     tdb_txn_state_t state;
@@ -117,6 +122,19 @@ void txn_leave_registry(tdb_txn_t *txn);
  *         its deadline
  */
 int txn_require_active(tdb_txn_t *txn);
+
+/**
+ * txn_write_floor
+ * the sequence a write of a key is checked from at commit: its write base if above the snapshot,
+ * else the snapshot
+ * @param txn the transaction
+ * @param cf_index the key's family
+ * @param key the key bytes
+ * @param key_size length of key
+ * @return the floor
+ */
+uint64_t txn_write_floor(const tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key,
+                         size_t key_size);
 
 /**
  * txn_key_hash

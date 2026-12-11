@@ -976,6 +976,42 @@ int tidesdb_txn_get_ttl(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const u
                         size_t key_size, time_t *ttl);
 
 /**
+ * tidesdb_txn_get_latest
+ * read the newest committed version of a key instead of the snapshot's, for a caller that holds
+ * its own lock on the key. the transaction's own write is returned as in tidesdb_txn_get. below
+ * snapshot isolation this is tidesdb_txn_get with seq 0
+ * @param txn transaction
+ * @param cf target column family
+ * @param key key data
+ * @param key_size size of key in bytes
+ * @param value out -- newly allocated value the caller frees
+ * @param value_size out -- size of value in bytes
+ * @param seq out, may be NULL -- the sequence to pass to tidesdb_txn_set_write_base, also on
+ * TDB_ERR_NOT_FOUND
+ * @return the codes of tidesdb_txn_get
+ */
+int tidesdb_txn_get_latest(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uint8_t *key,
+                           size_t key_size, uint8_t **value, size_t *value_size, uint64_t *seq);
+
+/**
+ * tidesdb_txn_set_write_base
+ * after writing a key from a tidesdb_txn_get_latest read, check the write at commit against
+ * versions committed after base instead of after the snapshot. also valid for a key every writer
+ * commits together with such a key, such as a row's index entries. the lowest base for a key is
+ * kept, it is capped at the first tidesdb_txn_get_latest of the key, and a rollback to a savepoint
+ * drops the bases noted after it. below snapshot isolation this does nothing
+ * @param txn transaction
+ * @param cf target column family
+ * @param key key data
+ * @param key_size size of key in bytes
+ * @param base the sequence to validate writes of the key from, from tidesdb_txn_get_latest
+ * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS on a NULL argument or a base above what has committed,
+ * TDB_ERR_TXN_EXPIRED, or TDB_ERR_MEMORY
+ */
+int tidesdb_txn_set_write_base(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uint8_t *key,
+                               size_t key_size, uint64_t base);
+
+/**
  * tidesdb_txn_get_notrack
  * read a key at the transaction snapshot without recording it into the conflict footprint, for
  * existence probes (such as primary-key uniqueness) that should not pollute the write-write base

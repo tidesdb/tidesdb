@@ -389,7 +389,8 @@ static int txn_validate_writes(tdb_txn_t *txn, const tidesdb_source_t *sources, 
                 newer = 1;
             if (!newer && first_committer_wins)
                 rc = txn_probe_newer(sources, num_sources, op.cf_index, op.key, op.key_size,
-                                     snapshot, below, &newer);
+                                     txn_write_floor(txn, op.cf_index, op.key, op.key_size), below,
+                                     &newer);
         }
         if (rc != TDB_SUCCESS) return rc;
         if (newer) return TDB_ERR_CONFLICT;

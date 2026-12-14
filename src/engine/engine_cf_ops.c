@@ -22,8 +22,9 @@
 #include "manifest/manifest.h"
 #include "sstable/sstable.h" /* sstable_klog_filename */
 
-/* the poll interval and bound a cf DDL operation waits for an in-flight compaction to finish before
- * it can claim the family; the product caps the wait so a stuck compaction surfaces as busy */
+/* the poll interval and bound a cf DDL operation or a backup waits for a compaction or a value-log
+ * reclaim to finish before it can claim the flag; the product caps the wait so a stuck holder
+ * surfaces as locked */
 #define ENGINE_CF_QUIESCE_STALL_US 1000
 #define ENGINE_CF_QUIESCE_TICKS    60000
 

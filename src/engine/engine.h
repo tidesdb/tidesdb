@@ -801,13 +801,16 @@ int engine_clone_cf(tidesdb_t *db, const char *src_name, const char *dst_name);
 
 /**
  * engine_backup
- * write a consistent, directly-openable copy of the database into dir -- flush the memtable, then,
- * with compaction frozen and ddl held off, copy the manifest, value log, wals, and every cf's klogs
- * so no copied file can be deleted mid-copy. defined in engine_backup.c
+ * write a consistent, directly-openable copy of the database into dir -- under the ddl lock claim
+ * every family's compaction flag and the value-log reclaim, hold new commits at a sequence bound,
+ * wait for the commits below it, flush, sync, and capture the manifest and the length of every
+ * file, then let commits run and copy those lengths. the claims are kept until the copy ends, so no
+ * copied file can be deleted mid-copy, and no wal is copied since the flush leaves nothing in one.
+ * defined in engine_backup.c
  * @param db the engine
  * @param dir the destination directory, must be absent or empty
- * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS, TDB_ERR_BUSY when compaction cannot be quiesced, or an
- * io or allocation error
+ * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS, TDB_ERR_LOCKED when a claim, the hold on commits or
+ * the drain of the flush queue is not had within its wait bound, or an io or allocation error
  */
 int engine_backup(tidesdb_t *db, const char *dir);
 

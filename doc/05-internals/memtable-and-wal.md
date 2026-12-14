@@ -295,6 +295,13 @@ length its own commit left behind, and clone copies each sstable to the length t
 recorded. A flush landing a new file meanwhile is not in either snapshot, which is what a
 point-in-time copy means.
 
+A backup needs one thing more, that no transaction is half applied when it captures. A batch
+whose first writes land in one memtable and whose last land in the next would be in the copy in
+part if the capture fell between them. So a backup holds new commits at the clock for the length
+of its cut: it sets a sequence bound, waits for every commit drawn below it to become visible,
+flushes, syncs and captures, then lifts the bound. That is a gate on the sequence draw, not this
+lock, and it is released before the copy begins.
+
 What removes files is compaction and value-log reclaim, and both are claimed with an atomic flag
 rather than locked out — the same claim the compaction scheduler already used. Backup takes the
 value-log claim too, because a reclaim moves live values from one segment into another and unlinks

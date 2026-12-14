@@ -129,7 +129,9 @@ typedef struct
  * @param flush_lock_inited whether flush_lock was initialized, so close only destroys an
  * initialized lock
  * @param ddl_lock serializes create, drop, rename and clone of families, from the check of a name
- * to the publication of the result, so two of them cannot both find a name free and both persist it
+ * to the publication of the result, so two of them cannot both find a name free and both persist
+ * it. a backup holds it through its cut, so the manifest it captures names no family it did not
+ * claim
  * @param ddl_lock_inited whether ddl_lock was initialized, so close only destroys an initialized
  * lock
  * @param install_lock orders the install phase by flush ticket so immutables install oldest-first

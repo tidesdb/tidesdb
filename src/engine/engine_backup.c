@@ -14,21 +14,20 @@
 #include "base/errors.h"
 #include "base/log.h"
 #include "column_family/level/level_set.h"
-#include "compat.h" /* mkdir, opendir/readdir, stat, S_ISDIR, PATH_SEPARATOR, usleep, errno */
+#include "compat.h" /* mkdir, opendir/readdir, fstat, S_ISREG, PATH_SEPARATOR, errno */
 #include "engine_internal.h"
 #include "io/block_manager.h"
 #include "manifest/manifest.h"
 #include "sstable/sstable.h"
 #include "txn/mvcc.h"
 
-/* a backup directory and its per-cf subdirectories are created with the same mode as the live db */
+/* a backup directory is created with the same mode as the live db */
 #define ENGINE_BACKUP_DIR_MODE 0755
 
 /* the copy buffer for streaming one file to the backup */
 #define ENGINE_BACKUP_COPY_BUF 65536
 
-/* upper bound on a backup path (destination dir, a separator, a cf name, a separator, a klog name)
- */
+/* upper bound on a backup path (destination dir, a separator, a file name) */
 #define ENGINE_BACKUP_PATH_MAX 4096
 
 /* join a directory and a leaf into dst with the platform separator; returns -1 if it would not fit
@@ -240,7 +239,7 @@ static int engine_sync_cf_klogs(cf_t *cf)
 }
 
 /* force the value log and every klog to disk so the copy captures complete files, then commit the
- * clock high-water */
+ * cut sequence, the last one the copy holds */
 static int engine_backup_sync(tidesdb_t *db, cf_t *const *cfs, int n, uint64_t sequence)
 {
     for (int i = 0; i < n; i++)
@@ -250,8 +249,8 @@ static int engine_backup_sync(tidesdb_t *db, cf_t *const *cfs, int n, uint64_t s
     }
     if (db->vlog && vlog_sync(db->vlog) != VLOG_OK) return TDB_ERR_IO;
 
-    /* record the clock high-water so a database opened on the copy, which has no wal to replay,
-     * seeds its sequence past every key the copied sstables hold rather than filtering them out */
+    /* record the cut sequence so a database opened on the copy, which has no wal to replay, seeds
+     * its sequence past every key the copied sstables hold rather than filtering them out */
     tidesdb_manifest_update_sequence(db->manifest, sequence);
     return tidesdb_manifest_commit(db->manifest, db->manifest->path, 1) == 0 ? TDB_SUCCESS
                                                                              : TDB_ERR_IO;

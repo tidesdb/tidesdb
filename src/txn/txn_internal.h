@@ -42,6 +42,11 @@
  * @param xid the two-phase-commit transaction id, owned, NULL unless prepared
  * @param xid_size length of xid
  * @param writeset the buffered write set
+ * @param bases the write base of each key that has one, an 8-byte sequence per key, NULL until the
+ *              first is noted. atomic because the stats sweep reads the pointer from another thread
+ *              while the transaction is registered
+ * @param read_marks the sequence of the first tdb_txn_get_latest of each key, which caps the key's
+ *                   base, kept and published as bases is
  * @param readset recorded reads for repeatable-read and stronger, NULL at lower levels
  * @param registry the live-transaction registry this txn joined, NULL if it did not join
  * @param registry_shard the registry shard this txn was added to, derived from its own address and
@@ -51,6 +56,7 @@
  * joins
  * @param sp_names savepoint names, parallel to sp_counts
  * @param sp_counts write-set op counts each savepoint was taken at
+ * @param sp_base_counts how many bases were noted at each savepoint, parallel to sp_counts
  * @param num_sp number of live savepoints
  * @param sp_cap allocated length of the savepoint arrays
  * @param state the lifecycle state
@@ -78,9 +84,6 @@ struct tdb_txn
     uint8_t *xid;
     size_t xid_size;
     tidesdb_writeset_t *writeset;
-    /* per-key 8-byte sequences, NULL until first used: the write base of each key, and the first
-     * tdb_txn_get_latest of each key, which caps its base. atomic because the stats sweep reads
-     * them from another thread while the transaction is registered */
     _Atomic(tidesdb_writeset_t *) bases;
     _Atomic(tidesdb_writeset_t *) read_marks;
     tidesdb_readset_t *readset;
@@ -89,7 +92,7 @@ struct tdb_txn
     int registry_index;
     char **sp_names;
     int *sp_counts;
-    int *sp_base_counts; /* count of bases at each savepoint, parallel to sp_counts */
+    int *sp_base_counts;
     int num_sp;
     int sp_cap;
     tdb_txn_state_t state;
@@ -126,8 +129,8 @@ int txn_require_active(tdb_txn_t *txn);
 
 /**
  * txn_write_floor
- * the sequence a write of a key is checked from at commit: its write base if above the snapshot,
- * else the snapshot
+ * the sequence a write of a key is checked from at commit, its write base when that is above the
+ * snapshot and the snapshot otherwise
  * @param txn the transaction
  * @param cf_index the key's family
  * @param key the key bytes

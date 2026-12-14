@@ -180,8 +180,23 @@ int tdb_txn_get_ttl(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_
 
 /**
  * tdb_txn_get_latest
- * see tidesdb_txn_get_latest
- * @return the same codes as tdb_txn_get
+ * read the newest committed version of a key rather than the snapshot's, and report the sequence
+ * the answer is current as of, for a caller that serialises writers of the key itself. the first
+ * such read of a key is noted, since it caps the key's write base. below snapshot isolation this is
+ * tdb_txn_get with seq 0
+ * @param txn the transaction
+ * @param cf_index the target column family's prefix index
+ * @param key the key bytes
+ * @param key_size length of key
+ * @param sources the caller's newest-first external source stack
+ * @param num_sources number of external sources
+ * @param value out, receives a malloc'd value on a live hit (caller frees)
+ * @param value_size out, receives the value length on a hit
+ * @param seq out, may be NULL -- the sequence to hand tdb_txn_set_write_base, set on
+ *            TDB_ERR_NOT_FOUND too. for a key this transaction already wrote, the floor that write
+ *            is checked from
+ * @return the same codes as tdb_txn_get, with TDB_ERR_INVALID_ARGS also for a NULL value or
+ *         value_size or an empty key, and TDB_ERR_MEMORY also when the read could not be noted
  */
 int tdb_txn_get_latest(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_t key_size,
                        const tidesdb_source_t *sources, int num_sources, uint8_t **value,
@@ -189,9 +204,18 @@ int tdb_txn_get_latest(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, si
 
 /**
  * tdb_txn_set_write_base
- * see tidesdb_txn_set_write_base
- * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS when base is above the decided watermark, or
- * TDB_ERR_MEMORY
+ * check a write of a key at commit against versions committed after base instead of after the
+ * snapshot. the lowest base noted for a key is kept, a base is capped at the key's first
+ * tdb_txn_get_latest, and one at or below the snapshot is noted as the snapshot. below snapshot
+ * isolation this does nothing
+ * @param txn the transaction
+ * @param cf_index the target column family's prefix index
+ * @param key the key bytes
+ * @param key_size length of key
+ * @param base the sequence to check writes of the key from, as tdb_txn_get_latest reported it
+ * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS on a NULL or empty key, a finished transaction or a
+ *         base above the visible watermark, TDB_ERR_TXN_EXPIRED, TDB_ERR_TXN_ABORTED, or
+ *         TDB_ERR_MEMORY, which aborts the transaction
  */
 int tdb_txn_set_write_base(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_t key_size,
                            uint64_t base);
@@ -420,11 +444,12 @@ int tdb_txn_savepoint(tdb_txn_t *txn, const char *name);
 
 /**
  * tdb_txn_rollback_to_savepoint
- * discard writes made after the named savepoint, keeping the transaction alive, and drop savepoints
- * taken after it
+ * discard writes made after the named savepoint and the write bases noted after it, keeping the
+ * transaction alive, and drop savepoints taken after it
  * @param txn the transaction
  * @param name the savepoint name
- * @return TDB_SUCCESS, or TDB_ERR_NOT_FOUND if the name is unknown, or TDB_ERR_INVALID_ARGS
+ * @return TDB_SUCCESS, TDB_ERR_NOT_FOUND if the name is unknown, TDB_ERR_INVALID_ARGS, or
+ *         TDB_ERR_MEMORY when what remains could not be indexed again, which aborts the transaction
  */
 int tdb_txn_rollback_to_savepoint(tdb_txn_t *txn, const char *name);
 
@@ -543,7 +568,8 @@ uint64_t tdb_txn_read_floor(const tdb_txn_t *txn);
  * tdb_txn_pin_snapshot
  * lower a registered transaction's frozen snapshot to an earlier sequence, so its reads resolve as
  * of that point rather than as of its own begin. only meaningful at repeatable-read and stronger,
- * since the weaker levels do not read the frozen value at all
+ * since the weaker levels do not read the frozen value at all. lowering it drops every write base,
+ * which only makes the write check stricter
  * @param txn the transaction, which must already hold a frozen snapshot
  * @param seq the sequence to read at; ignored when above the transaction's own snapshot, so this
  *            only ever moves the ceiling backwards
@@ -595,8 +621,8 @@ tidesdb_writeset_t *tdb_txn_writeset(tdb_txn_t *txn);
 
 /**
  * tdb_txn_mem_bytes
- * the approximate heap this transaction holds, its write set plus read set, for db-level memory
- * stats
+ * the approximate heap this transaction holds, its write set, write bases, read marks and read
+ * set, for db-level memory stats
  * @param txn the transaction
  * @return the byte estimate, or 0 if txn is NULL
  */

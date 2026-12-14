@@ -615,8 +615,9 @@ Below snapshot isolation this does nothing.
 
 | Code | Cause |
 | --- | --- |
-| `TDB_ERR_INVALID_ARGS` | A `NULL` argument, a zero-length key, or a `base` above what has committed |
+| `TDB_ERR_INVALID_ARGS` | A `NULL` argument, a zero-length key, a transaction already resolved, or a `base` above what has committed |
 | `TDB_ERR_TXN_EXPIRED` | The transaction is no longer active |
+| `TDB_ERR_TXN_ABORTED` | Another thread called `tidesdb_txn_request_abort` on the transaction |
 | `TDB_ERR_MEMORY` | Allocation failed; the transaction is aborted |
 
 ### See Also
@@ -1355,6 +1356,7 @@ rolled back to again.
 | `TDB_ERR_INVALID_ARGS` | `txn` or `name` is `NULL`, or the transaction is already resolved |
 | `TDB_ERR_TXN_EXPIRED` | A timeout has passed; the transaction is aborted by this call |
 | `TDB_ERR_TXN_ABORTED` | Another thread called `tidesdb_txn_request_abort` on the transaction |
+| `TDB_ERR_MEMORY` | The writes that remain could not be indexed again; the transaction is aborted |
 
 ## tidesdb_txn_release_savepoint
 

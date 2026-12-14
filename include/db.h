@@ -989,8 +989,11 @@ int tidesdb_txn_get_ttl(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const u
  * @param value out -- newly allocated value the caller frees
  * @param value_size out -- size of value in bytes
  * @param seq out, may be NULL -- the sequence to pass to tidesdb_txn_set_write_base, also on
- * TDB_ERR_NOT_FOUND
- * @return the codes of tidesdb_txn_get
+ * TDB_ERR_NOT_FOUND. for a key this transaction already wrote, the sequence that write is already
+ * checked from
+ * @return TDB_SUCCESS, TDB_ERR_NOT_FOUND, TDB_ERR_INVALID_ARGS on a NULL txn, cf, key, value or
+ * value_size, an empty key or a finished transaction, TDB_ERR_TXN_EXPIRED if a timeout has passed,
+ * TDB_ERR_TXN_ABORTED, TDB_ERR_MEMORY, or TDB_ERR_IO or TDB_ERR_CORRUPTION from a source read
  */
 int tidesdb_txn_get_latest(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uint8_t *key,
                            size_t key_size, uint8_t **value, size_t *value_size, uint64_t *seq);
@@ -1007,8 +1010,10 @@ int tidesdb_txn_get_latest(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, cons
  * @param key key data
  * @param key_size size of key in bytes
  * @param base the sequence to validate writes of the key from, from tidesdb_txn_get_latest
- * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS on a NULL argument or a base above what has committed,
- * TDB_ERR_TXN_EXPIRED, or TDB_ERR_MEMORY
+ * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS on a NULL argument, an empty key, a finished
+ * transaction or a base above what has committed, TDB_ERR_TXN_EXPIRED, TDB_ERR_TXN_ABORTED, or
+ * TDB_ERR_MEMORY, which aborts the transaction, since a higher base left in force could excuse a
+ * commit the write never saw
  */
 int tidesdb_txn_set_write_base(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uint8_t *key,
                                size_t key_size, uint64_t base);

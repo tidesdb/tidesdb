@@ -553,14 +553,30 @@ int engine_txn_contains(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *key, size_t
 
 /**
  * engine_txn_get_latest
- * see tidesdb_txn_get_latest
+ * read the newest committed version of a key through the db-level source stack, with the sequence
+ * it is current as of; the engine half of tidesdb_txn_get_latest
+ * @param txn the transaction
+ * @param cf the column family
+ * @param key the key bytes
+ * @param key_size length of key
+ * @param value out -- newly allocated value the caller frees
+ * @param value_size out -- length of value
+ * @param seq out, may be NULL -- the sequence to hand engine_txn_set_write_base
+ * @return the codes of tdb_txn_get_latest, or TDB_ERR_INVALID_ARGS on a NULL txn or cf
  */
 int engine_txn_get_latest(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *key, size_t key_size,
                           uint8_t **value, size_t *value_size, uint64_t *seq);
 
 /**
  * engine_txn_set_write_base
- * see tidesdb_txn_set_write_base
+ * note the sequence a write of a key is checked from at commit; the engine half of
+ * tidesdb_txn_set_write_base
+ * @param txn the transaction
+ * @param cf the column family
+ * @param key the key bytes
+ * @param key_size length of key
+ * @param base the sequence engine_txn_get_latest reported
+ * @return the codes of tdb_txn_set_write_base, or TDB_ERR_INVALID_ARGS on a NULL txn or cf
  */
 int engine_txn_set_write_base(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *key, size_t key_size,
                               uint64_t base);

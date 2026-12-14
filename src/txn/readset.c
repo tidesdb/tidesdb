@@ -161,8 +161,8 @@ int tidesdb_readset_record(tidesdb_readset_t *rs, uint32_t cf_index, const uint8
 
     pthread_rwlock_wrlock(&rs->lock);
 
-    /* keep the lower observed seq for a key already read: reads at different ceilings (a snapshot
-     * read and a tidesdb_txn_get_latest) must all still hold at commit */
+    /* keep the lower observed seq for a key already read, since reads at different ceilings (a
+     * snapshot read and a tidesdb_txn_get_latest) must all still hold at commit */
     const int existing = readset_index(rs, cf_index, key, key_size);
     if (existing >= 0)
     {

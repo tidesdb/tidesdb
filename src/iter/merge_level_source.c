@@ -239,6 +239,10 @@ void level_merge_source(level_merge_source_t *s, sstable_t *const *ssts,
     out->seek = lv_seek;
     out->seek_for_prev = lv_seek_for_prev;
     out->get = lv_get;
-    out->covers = lv_covers;
+    /* the hook walks every table of the run for every key the merge yields, so it is set only when
+     * some table of the run carries an interval. the tables are immutable and the cursors borrow
+     * their sets, so a run that carries none now carries none for as long as this source lives */
+    for (int i = 0; i < n && !out->covers; i++)
+        if (sstable_iter_intervals(iters[i])) out->covers = lv_covers;
     out->ctx = s;
 }

@@ -474,6 +474,10 @@ jobs:
             # setting by another name and binfmt-invoked qemu reads it, so the child resolves its
             # loader the way its parent already does
             export QEMU_LD_PREFIX=/usr/riscv64-linux-gnu
+            # the benchmark cases inside the test binaries run a million operations each, which is
+            # seconds natively and most of this job's half hour under emulation. they time rather
+            # than check, and every native leg still runs them
+            export TIDESDB_TEST_SKIP_BENCH=1
             # emulation is reliable enough here that a failure is treated as a real failure
             ctest --output-on-failure --timeout 5400 --build-config Release
           else

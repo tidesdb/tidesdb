@@ -19,11 +19,19 @@
 static UNUSED const char *test_filter = NULL;
 static UNUSED int tests_skipped = 0;
 
+/* a benchmark case times a large workload and checks little that a smaller test beside it does not.
+ * natively that costs seconds, but under an emulated target one case runs for minutes, so a run
+ * that sets this variable leaves out every case whose name starts with the prefix */
+#define TEST_SKIP_BENCH_ENV    "TIDESDB_TEST_SKIP_BENCH"
+#define TEST_BENCH_NAME_PREFIX "bench"
+static UNUSED int test_skip_bench = 0;
+
 /* call at the top of main(argc, argv) to enable --filter or positional arg */
-#define INIT_TEST_FILTER(argc, argv)             \
-    do                                           \
-    {                                            \
-        if ((argc) > 1) test_filter = (argv)[1]; \
+#define INIT_TEST_FILTER(argc, argv)                           \
+    do                                                         \
+    {                                                          \
+        if ((argc) > 1) test_filter = (argv)[1];               \
+        test_skip_bench = getenv(TEST_SKIP_BENCH_ENV) != NULL; \
     } while (0)
 
 /* disable format-truncation warnings for test utilities. all path buffers use 1024 bytes */
@@ -43,19 +51,25 @@ static UNUSED int tests_skipped = 0;
 #define ASSERT_TRUE(a)  assert(a)
 #define ASSERT_FALSE(a) assert(!(a))
 
-#define RUN_TEST(test_func, test_passed)                     \
-    do                                                       \
-    {                                                        \
-        if (test_filter && !strstr(#test_func, test_filter)) \
-        {                                                    \
-            tests_skipped++;                                 \
-            break;                                           \
-        }                                                    \
-        printf(YELLOW "Running: %s... " RESET, #test_func);  \
-        fflush(stdout);                                      \
-        test_func();                                         \
-        printf(GREEN "PASSED\n" RESET);                      \
-        tests_passed++;                                      \
+#define RUN_TEST(test_func, test_passed)                                                          \
+    do                                                                                            \
+    {                                                                                             \
+        if (test_filter && !strstr(#test_func, test_filter))                                      \
+        {                                                                                         \
+            tests_skipped++;                                                                      \
+            break;                                                                                \
+        }                                                                                         \
+        if (test_skip_bench &&                                                                    \
+            strncmp(#test_func, TEST_BENCH_NAME_PREFIX, sizeof(TEST_BENCH_NAME_PREFIX) - 1) == 0) \
+        {                                                                                         \
+            tests_skipped++;                                                                      \
+            break;                                                                                \
+        }                                                                                         \
+        printf(YELLOW "Running: %s... " RESET, #test_func);                                       \
+        fflush(stdout);                                                                           \
+        test_func();                                                                              \
+        printf(GREEN "PASSED\n" RESET);                                                           \
+        tests_passed++;                                                                           \
     } while (0)
 
 /* a test that closes its database owns no sstables afterwards, so the live handle count has to come

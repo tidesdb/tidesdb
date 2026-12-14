@@ -52,6 +52,7 @@ version is rejected; there is no best-effort path.
 | 10.0.x  | 10          | 10             | any 10.x          |
 | 10.1.x  | 10          | 10             | any 10.x          |
 | 10.2.x  | 10          | 10             | any 10.x          |
+| 10.3.x  | 10          | 10             | any 10.x          |
 
 - **10.0.0 opens the v10 format line.** It does not read anything written by
   9.x, and no migration tooling ships for that step - a 9.x database is

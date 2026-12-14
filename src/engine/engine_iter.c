@@ -36,29 +36,40 @@ static int engine_iter_tracks(const tidesdb_txn_t *txn)
 }
 
 /* copy a bound into an owned buffer, the successor of the key when after is set -- the key with a
- * zero byte appended, the smallest key above it. a failed copy is recorded rather than returned, so
- * the footprint is widened to the whole family when it is recorded instead of narrowed */
-static void engine_iter_take(tidesdb_iter_t *it, uint8_t **dst, size_t *dst_len, const uint8_t *src,
-                             size_t len, int after)
+ * zero byte appended, the smallest key above it. the buffer is kept and written in place when the
+ * bound fits, since a scan moves its upper bound at every step and would otherwise allocate at
+ * every one. a failed copy is recorded rather than returned, so the footprint is widened to the
+ * whole family when it is recorded instead of narrowed */
+static void engine_iter_take(tidesdb_iter_t *it, uint8_t **dst, size_t *dst_len, size_t *dst_cap,
+                             const uint8_t *src, size_t len, int after)
 {
-    uint8_t *copy = malloc(len + (after ? 1 : 0));
-    if (!copy)
+    const size_t need = len + (after ? 1 : 0);
+    if (need > *dst_cap)
     {
-        it->footprint_lost = 1;
-        return;
+        uint8_t *grown = malloc(need);
+        if (!grown)
+        {
+            it->footprint_lost = 1;
+            return;
+        }
+        /* copied before the old buffer goes, since a caller may hand one bound in as the other's
+         * source or as its own */
+        memcpy(grown, src, len);
+        free(*dst);
+        *dst = grown;
+        *dst_cap = need;
     }
-    memcpy(copy, src, len);
-    if (after) copy[len] = 0;
-    free(*dst);
-    *dst = copy;
-    *dst_len = len + (after ? 1 : 0);
+    else
+        memmove(*dst, src, len);
+    if (after) (*dst)[len] = 0;
+    *dst_len = need;
 }
 
 /* widen the footprint downward to a key */
 static void engine_iter_cover_low(tidesdb_iter_t *it, const uint8_t *key, size_t key_size)
 {
     if (it->lo && tdb_key_cmp(it->lo, it->lo_size, key, key_size) <= 0) return;
-    engine_iter_take(it, &it->lo, &it->lo_size, key, key_size, 0);
+    engine_iter_take(it, &it->lo, &it->lo_size, &it->lo_cap, key, key_size, 0);
 }
 
 /* widen the footprint upward to include a key */
@@ -66,7 +77,7 @@ static void engine_iter_cover_high(tidesdb_iter_t *it, const uint8_t *key, size_
 {
     if (it->hi_open) return;
     if (it->hi && tdb_key_cmp(it->hi, it->hi_size, key, key_size) > 0) return;
-    engine_iter_take(it, &it->hi, &it->hi_size, key, key_size, 1);
+    engine_iter_take(it, &it->hi, &it->hi_size, &it->hi_cap, key, key_size, 1);
 }
 
 /* the scan ran off the front: it covered from the range's lower bound, or from below every key */
@@ -128,10 +139,12 @@ int engine_iter_new_range(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *lower, si
     it->cf = cf;
     it->txn = txn;
     it->tracked = engine_iter_tracks(txn);
+    /* the range bounds are copied once and never moved, so nothing keeps their capacities */
+    size_t lower_cap = 0, upper_cap = 0;
     if (it->tracked && lower && lower_size > 0)
-        engine_iter_take(it, &it->bound_lo, &it->bound_lo_size, lower, lower_size, 0);
+        engine_iter_take(it, &it->bound_lo, &it->bound_lo_size, &lower_cap, lower, lower_size, 0);
     if (it->tracked && upper && upper_size > 0)
-        engine_iter_take(it, &it->bound_hi, &it->bound_hi_size, upper, upper_size, 0);
+        engine_iter_take(it, &it->bound_hi, &it->bound_hi_size, &upper_cap, upper, upper_size, 0);
     /* the isolation-aware read ceiling, not the frozen begin snapshot: a read-committed scan reads
        at the watermark of its creation, as a point read does, and holds that ceiling against the
        reclamation floor until the iterator is freed, since the scan resolves to versions at or

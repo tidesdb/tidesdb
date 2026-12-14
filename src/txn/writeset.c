@@ -263,6 +263,14 @@ static int writeset_range_covers(const writeset_op *op, const uint8_t *key, cons
     return tdb_key_cmp(key, key_size, op->buf + op->key_size, op->value_size) < 0;
 }
 
+int tidesdb_writeset_points_distinct(const tidesdb_writeset_t *ws)
+{
+    if (!ws) return 0;
+    const int points = ws->count - ws->n_ranges;
+    if (points == 0) return 1;
+    return ws->keys && skip_list_count_entries(ws->keys) == points;
+}
+
 skip_list_t *tidesdb_writeset_keys(const tidesdb_writeset_t *ws)
 {
     return ws ? ws->keys : NULL;

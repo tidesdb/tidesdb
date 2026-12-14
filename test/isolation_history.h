@@ -23,7 +23,13 @@
 #include "db.h"
 #include "test_utils.h"
 
-#define HIST_DB_DIR "." PATH_SEPARATOR "test_isolation_history_db"
+/* the store's directory. each binary that includes this names its own before the include, since
+ * every one of them removes and recreates it and a suite run in parallel starts them side by side
+ */
+#ifndef HIST_DB_NAME
+#define HIST_DB_NAME "test_isolation_history_db"
+#endif
+#define HIST_DB_DIR "." PATH_SEPARATOR HIST_DB_NAME
 #define HIST_CF     "lists"
 #define HIST_CF_B   "lists_b"
 

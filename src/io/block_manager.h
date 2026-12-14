@@ -474,6 +474,17 @@ int block_manager_cursor_skip_corrupt(block_manager_cursor_t *cursor);
 int block_manager_cursor_resync_past_hole(block_manager_cursor_t *cursor);
 
 /**
+ * block_manager_cursor_find_valid_block
+ * scan forward from the cursor for the next whole block, whatever lies at the cursor itself, and
+ * put the cursor at its start. a log reader calls this at a block it cannot read to tell a torn
+ * tail, which nothing whole follows, from damage in the middle of the file. the checksum gate of
+ * block_manager_cursor_resync_past_hole applies, so a magic-shaped byte run cannot pass for a block
+ * @param cursor the cursor positioned at the unreadable block
+ * @return 0 if the cursor was repositioned at a valid block, -1 if none remains before end of file
+ */
+int block_manager_cursor_find_valid_block(block_manager_cursor_t *cursor);
+
+/**
  * block_manager_truncate
  * truncates a block manager to 0 removing all blocks
  * @param bm the block manager to truncate

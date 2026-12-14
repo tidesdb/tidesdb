@@ -308,19 +308,15 @@ static block_manager_block_t *block_manager_read_block_at_offset(block_manager_t
     return block;
 }
 
-int block_manager_cursor_resync_past_hole(block_manager_cursor_t *cursor)
+/**
+ * bm_cursor_find_valid_frame
+ * scan forward from the cursor for the next whole block, one whose frame ends on the footer magic
+ * and whose payload passes its checksum, and put the cursor at its start
+ * @param cursor the cursor, positioned at or before the bytes to scan
+ * @return 0 with the cursor on the block found, -1 when no whole block lies at or past the cursor
+ */
+static int bm_cursor_find_valid_frame(block_manager_cursor_t *cursor)
 {
-    if (!cursor) return -1;
-
-    /* a reservation hole reads back as a zero size field. a nonzero size is either a real block or
-     * genuine corruption block_manager_cursor_skip_corrupt already stopped on, so leave it alone.
-     */
-    uint32_t hole_size;
-    if (bm_read_size_field(cursor->bm->fd, cursor->current_pos, &hole_size) !=
-        BLOCK_MANAGER_SIZE_FIELD_SIZE)
-        return -1;
-    if (hole_size != 0) return -1;
-
     const uint64_t extent =
         atomic_load_explicit(&cursor->bm->current_file_size, memory_order_acquire);
 
@@ -389,6 +385,28 @@ int block_manager_cursor_resync_past_hole(block_manager_cursor_t *cursor)
     }
 
     return -1;
+}
+
+int block_manager_cursor_resync_past_hole(block_manager_cursor_t *cursor)
+{
+    if (!cursor) return -1;
+
+    /* a reservation hole reads back as a zero size field. a nonzero size is either a real block or
+     * genuine corruption block_manager_cursor_skip_corrupt already stopped on, so leave it alone.
+     */
+    uint32_t hole_size;
+    if (bm_read_size_field(cursor->bm->fd, cursor->current_pos, &hole_size) !=
+        BLOCK_MANAGER_SIZE_FIELD_SIZE)
+        return -1;
+    if (hole_size != 0) return -1;
+
+    return bm_cursor_find_valid_frame(cursor);
+}
+
+int block_manager_cursor_find_valid_block(block_manager_cursor_t *cursor)
+{
+    if (!cursor) return -1;
+    return bm_cursor_find_valid_frame(cursor);
 }
 
 block_manager_block_t *block_manager_cursor_read(block_manager_cursor_t *cursor)

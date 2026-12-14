@@ -141,6 +141,13 @@ are raised, never merely stored, so replaying an older snapshot cannot walk them
 Replay reads blocks forward, applying each batch. A batch whose fields would overrun its
 payload is treated as truncated, which is what a torn final commit looks like.
 
+Replay stops at the first block it cannot read, and what lies past that block decides what the
+damage was. With no whole block after it, it is a **torn tail**, the commit a crash interrupted.
+Nothing committed is lost, but the log is rewritten as a snapshot of what was replayed, because
+the log appends at the end of the file and the next commit would otherwise land behind the torn
+bytes, where no later replay reaches it. A whole block further on means the log **rotted in the
+middle**, since an append-only log never writes past a tear, and that is the second case below.
+
 The interesting decision is what happens when the manifest is damaged. It could refuse to
 open. It does not — because **the sstables on disk are the real ground truth**, and their
 footers are self-describing enough to rebuild the catalogue from.

@@ -17,23 +17,31 @@
 #define MANIFEST_TMP_EXT     ".tmp."
 #define MANIFEST_TMP_EXT_LEN (sizeof(MANIFEST_TMP_EXT) - 1)
 
+/* what a replay found at the end of the log -- every block read, an unreadable tail with nothing
+ * whole after it, or an unreadable block with a whole one after it */
+#define MANIFEST_REPLAY_CLEAN     0
+#define MANIFEST_REPLAY_TORN_TAIL 1
+#define MANIFEST_REPLAY_CORRUPT   (-1)
+
 /**
  * manifest_replay_locked
  * replay every committed block in the open log into the in-memory set. a torn tail (a crash mid
- * append leaves the last block unreadable) is skipped so the last durable commit wins, but a
- * corrupt block that is followed by valid blocks is genuine mid-file corruption -- an append-only
+ * append leaves the last block unreadable) is skipped so the last durable commit wins, but an
+ * unreadable block that is followed by a valid one is genuine mid-file corruption -- an append-only
  * log never writes past a torn tail -- so it fails loud rather than silently dropping entries. a
  * batch payload that will not decode under a valid block frame is corruption too
  * @param manifest the manifest whose open log is replayed
- * @return 0 on a clean replay, -1 on mid-file corruption (the caller must refuse to open)
+ * @return MANIFEST_REPLAY_CLEAN, MANIFEST_REPLAY_TORN_TAIL when the log ends in bytes that are not
+ *         a block (the caller rewrites the log so the next commit does not land behind them), or
+ *         MANIFEST_REPLAY_CORRUPT on mid-file corruption (the caller keeps the prefix and rebuilds
+ *         the rest from the files on disk)
  */
 static int manifest_replay_locked(tidesdb_manifest_t *manifest)
 {
     block_manager_cursor_t *cursor = NULL;
-    if (block_manager_cursor_init(&cursor, manifest->bm) != 0) return 0;
+    if (block_manager_cursor_init(&cursor, manifest->bm) != 0) return MANIFEST_REPLAY_CLEAN;
 
-    int rc = 0;
-    int skipped = 0; /* set on a skipped unreadable block; a later valid block means mid-file rot */
+    int rc = MANIFEST_REPLAY_CLEAN;
     if (block_manager_cursor_goto_first(cursor) == 0)
     {
         while (1)
@@ -41,23 +49,26 @@ static int manifest_replay_locked(tidesdb_manifest_t *manifest)
             block_manager_block_t *block = block_manager_cursor_read(cursor);
             if (!block)
             {
-                if (block_manager_cursor_skip_corrupt(cursor) == 0)
-                {
-                    skipped = 1;
-                    continue;
-                }
-                if (block_manager_cursor_resync_past_hole(cursor) == 0)
-                {
-                    skipped = 1;
-                    continue;
-                }
-                break; /* nothing valid follows -- torn tail, tolerated */
+                /* no bytes past the cursor is the end of the log, the one clean way to stop */
+                uint64_t log_size = 0;
+                if (block_manager_get_size(manifest->bm, &log_size) != 0 ||
+                    cursor->current_pos >= log_size)
+                    break;
+
+                /* the scan asks only whether a whole block lies further on, whatever shape the
+                 * damage here has -- a payload or a checksum that rotted under an intact frame, or
+                 * a size field that no longer leads to the next block. replay ends either way, and
+                 * reporting the rot is what keeps the files the lost records named from being
+                 * swept as orphans */
+                rc = block_manager_cursor_find_valid_block(cursor) == 0 ? MANIFEST_REPLAY_CORRUPT
+                                                                        : MANIFEST_REPLAY_TORN_TAIL;
+                break;
             }
-            if (skipped || manifest_apply_batch(manifest, (const uint8_t *)block->data,
-                                                (size_t)block->size) != 0)
+            if (manifest_apply_batch(manifest, (const uint8_t *)block->data, (size_t)block->size) !=
+                0)
             {
                 block_manager_block_free(block);
-                rc = -1;
+                rc = MANIFEST_REPLAY_CORRUPT;
                 break;
             }
             block_manager_block_free(block);
@@ -473,7 +484,7 @@ tidesdb_manifest_t *tidesdb_manifest_open(const char *path)
         tidesdb_manifest_close(manifest);
         return NULL;
     }
-    if (replay_rc != 0)
+    if (replay_rc == MANIFEST_REPLAY_CORRUPT)
     {
         /* mid-file corruption -- self-heal rather than refuse. the sstable files on disk are the
          * ground truth and recovery reloads them, so keep the replayed prefix and rewrite
@@ -482,11 +493,14 @@ tidesdb_manifest_t *tidesdb_manifest_open(const char *path)
         TDB_DEBUG_LOG(TDB_LOG_WARN,
                       "manifest corruption in %s self-healing from the recovered prefix",
                       manifest->path[0] ? manifest->path : "(unknown)");
-        if (manifest_rollover_locked(manifest, 1) != 0)
-        {
-            tidesdb_manifest_close(manifest);
-            return NULL;
-        }
+    }
+    /* a torn tail is rewritten too, though nothing is lost with it. the log appends at the end of
+     * the file, so a commit made after this open would land behind the torn bytes, and the next
+     * replay would stop at them and drop that commit and every one after it */
+    if (replay_rc != MANIFEST_REPLAY_CLEAN && manifest_rollover_locked(manifest, 1) != 0)
+    {
+        tidesdb_manifest_close(manifest);
+        return NULL;
     }
     return manifest;
 }

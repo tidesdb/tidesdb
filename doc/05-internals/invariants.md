@@ -210,6 +210,8 @@ if the rule were broken. The enforcement column distinguishes three cases:
 | A duplicate name in the manifest keeps the record holding data | [Recovery](/internals/recovery) | `test_engine_open_keeps_the_duplicate_name_that_holds_data` -- the winner's data in the log, in a table, and nowhere, with the duplicate at the lower id. Keeping the lowest id fails it, and so does skipping the log scan |
 | A damaged manifest is rebuilt from the sstables on disk | [Manifest](/internals/manifest) | `manifest` tests cover discarding the log; `test_engine_rebuilds_catalogue_from_sstables` covers the readopt, and asserts the data reads back rather than only that the open succeeded |
 | A torn sstable is truncated to its last valid block | [Recovery](/internals/recovery) | `test_crash_recovery_torn_flush` |
+| Rot in the middle of the manifest is never read as a torn tail | [Manifest](/internals/manifest) | `test_manifest_rot_in_the_middle_is_not_taken_for_a_torn_tail` -- one flipped bit in the size field, the checksum and the payload of a middle block. Read as a tear, the open succeeds on the prefix and the orphan sweep unlinks every table the later blocks named |
+| A commit after a torn manifest tail is reached by the next replay | [Manifest](/internals/manifest) | `test_manifest_commit_after_a_torn_tail_survives_the_next_open` -- left in place, the torn bytes sit between the replayed blocks and every commit made after the open |
 
 ## Structural
 

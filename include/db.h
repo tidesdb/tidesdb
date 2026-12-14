@@ -712,7 +712,7 @@ int tidesdb_close(tidesdb_t *db);
  * tidesdb_create_column_family
  * create a column family and register it in the manifest
  * @param db database handle
- * @param name column family name
+ * @param name column family name, non-empty and shorter than TDB_MAX_CF_NAME_LEN bytes
  * @param config column family configuration, borrowed; its name field is ignored, since the name
  * argument is authoritative and is stamped onto the stored config
  * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS on a bad argument or a config that fails validation,

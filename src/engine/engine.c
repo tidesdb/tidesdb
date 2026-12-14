@@ -800,6 +800,10 @@ int engine_create_cf_locked(tidesdb_t *db, const char *name,
                             const tidesdb_column_family_config_t *config)
 {
     if (!db || !name || name[0] == '\0' || !config) return TDB_ERR_INVALID_ARGS;
+    /* a name the config cannot hold whole is the caller's to shorten. left to the stamp below it
+     * would be cut to fit, and the manifest, which takes the name as given, would refuse it only
+     * after an id was spent and with an error that names the disk */
+    if (strnlen(name, TDB_MAX_CF_NAME_LEN) >= TDB_MAX_CF_NAME_LEN) return TDB_ERR_INVALID_ARGS;
     if (atomic_load_explicit(&db->closing, memory_order_acquire)) return TDB_ERR_INVALID_DB;
     if (cf_registry_get_by_name(db->cfs, name)) return TDB_ERR_EXISTS;
 

@@ -108,16 +108,20 @@ boundary currently sits.
 
 This is the part worth understanding, because it determines which reads you should use.
 
-This applies to the levels that validate writes — snapshot and serializable. A write is not
-validated against your snapshot. It is validated against **the version you
-actually read for that key** — recorded when you called `tidesdb_txn_get`. A write with no prior
-read falls back to the snapshot.
+This applies to the levels that validate writes — snapshot and serializable. A write is validated
+**from your snapshot**: the commit is refused if the key has a version newer than the snapshot. A
+read at the snapshot returns the newest version at or below it, so that is the same question as
+whether the version you read is still the newest, and it is asked whether or not you read the key.
 
 So a read-modify-write is checked properly: you read version 5, someone else commits version 6,
-your write is rejected because the value you based it on is stale.
+your write is rejected because the value you based it on is stale. The one call that moves the line
+is `tidesdb_txn_get_latest`, which reads above the snapshot and has that key's write validated from
+the version it returned.
 
-The consequence is that **reads have costs beyond their own latency**. A read you record widens
-what your commit must validate, so reading keys you do not base writes on produces conflicts
+Recording a read is a separate matter. It is what repeatable read and serializable validate: a
+commit at those levels fails if a key it recorded a read for has a newer version, whether or not it
+wrote that key. So **reads have costs beyond their own latency**. A read you record widens what
+your commit must validate, so recording reads the outcome does not depend on produces conflicts
 that are not real. Four read entry points exist for this reason:
 
 | Call | Records the read | Use for |

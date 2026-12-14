@@ -169,6 +169,58 @@ static tidesdb_t *txnapi_fresh(char *db_path, tidesdb_column_family_t **cf)
     return db;
 }
 
+/* how a snapshot transaction read the key it goes on to write */
+#define TXNAPI_READ_TRACKED   0
+#define TXNAPI_READ_UNTRACKED 1
+#define TXNAPI_READ_NONE      2
+
+/* begin at snapshot isolation, read the key the given way, let another transaction commit over it,
+ * then write it and report what the commit said */
+static int txnapi_write_under_a_newer_commit(tidesdb_t *db, tidesdb_column_family_t *cf,
+                                             const int read_kind)
+{
+    tidesdb_txn_t *txn = NULL;
+    ASSERT_EQ(tidesdb_txn_begin_with_isolation(db, TDB_ISOLATION_SNAPSHOT, &txn), TDB_SUCCESS);
+
+    uint8_t *value = NULL;
+    size_t value_size = 0;
+    if (read_kind == TXNAPI_READ_TRACKED)
+        ASSERT_EQ(tidesdb_txn_get(txn, cf, (const uint8_t *)"k1", 2, &value, &value_size),
+                  TDB_SUCCESS);
+    if (read_kind == TXNAPI_READ_UNTRACKED)
+        ASSERT_EQ(tidesdb_txn_get_notrack(txn, cf, (const uint8_t *)"k1", 2, &value, &value_size),
+                  TDB_SUCCESS);
+    free(value);
+
+    txnapi_put(db, cf, "k1", "theirs");
+
+    ASSERT_EQ(tidesdb_txn_put(txn, cf, (const uint8_t *)"k1", 2, (const uint8_t *)"mine", 4, -1),
+              TDB_SUCCESS);
+    const int rc = tidesdb_txn_commit(txn);
+    tidesdb_txn_free(txn);
+    return rc;
+}
+
+/* a write at snapshot isolation is validated from the snapshot, so a version committed over the
+ * key since then refuses it however the transaction read the key, or whether it read it at all.
+ * recording the read is not what checks a read-modify-write */
+void test_txn_snapshot_write_conflicts_however_its_key_was_read(void)
+{
+    (void)remove_directory(TXNAPI_DB_DIR);
+    char db_path[] = TXNAPI_DB_DIR;
+    tidesdb_t *db = txnapi_open(db_path);
+    tidesdb_column_family_t *cf = txnapi_make_cf(db, TXNAPI_CF, TDB_ISOLATION_SNAPSHOT);
+
+    txnapi_put(db, cf, "k1", "v1");
+
+    ASSERT_EQ(txnapi_write_under_a_newer_commit(db, cf, TXNAPI_READ_TRACKED), TDB_ERR_CONFLICT);
+    ASSERT_EQ(txnapi_write_under_a_newer_commit(db, cf, TXNAPI_READ_UNTRACKED), TDB_ERR_CONFLICT);
+    ASSERT_EQ(txnapi_write_under_a_newer_commit(db, cf, TXNAPI_READ_NONE), TDB_ERR_CONFLICT);
+
+    ASSERT_EQ(tidesdb_close(db), TDB_SUCCESS);
+    (void)remove_directory(TXNAPI_DB_DIR);
+}
+
 /* the untracked read answers exactly as the tracked one does. it differs only in leaving the read
  * out of the conflict footprint, which must not cost it read-your-own-writes */
 void test_txn_get_notrack_answers_as_get_does(void)
@@ -1260,6 +1312,7 @@ int main(int argc, char **argv)
     INIT_TEST_FILTER(argc, argv);
     RUN_TEST(test_txn_request_abort_makes_the_transaction_fail_with_its_own_code, tests_passed);
     RUN_TEST(test_txn_get_notrack_answers_as_get_does, tests_passed);
+    RUN_TEST(test_txn_snapshot_write_conflicts_however_its_key_was_read, tests_passed);
     RUN_TEST(test_txn_get_reports_corrupt_separated_value_without_retrying, tests_passed);
     RUN_TEST(test_txn_begin_cf_adopts_the_family_isolation, tests_passed);
     RUN_TEST(test_txn_single_delete_hides_key_across_flush_and_reopen, tests_passed);

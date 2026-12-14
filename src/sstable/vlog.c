@@ -295,6 +295,8 @@ int vlog_open(const char *dir, const vlog_config_t *config, vlog_t **out)
     /* no builder is in flight yet, so every slot is free and nothing is protected */
     for (int i = 0; i < VLOG_MAX_BUILDERS; i++)
         atomic_store_explicit(&v->build_floors[i], VLOG_BUILD_FLOOR_NONE, memory_order_relaxed);
+    /* and no restatement has begun, so there is no fence for a reclaim to stay below */
+    atomic_store_explicit(&v->reclaim_fence, VLOG_BUILD_FLOOR_NONE, memory_order_relaxed);
     v->encodings = config->encodings;
     v->segment_target_bytes = config->segment_target_bytes > 0 ? config->segment_target_bytes
                                                                : VLOG_DEFAULT_SEGMENT_TARGET_BYTES;
@@ -725,17 +727,6 @@ void vlog_live_add(vlog_t *v, uint64_t number, uint64_t bytes, uint64_t count)
     if (slot == VLOG_MAX_SEGMENTS) return;
     atomic_fetch_add_explicit(&v->segments[slot].live_bytes, bytes, memory_order_relaxed);
     atomic_fetch_add_explicit(&v->segments[slot].live_count, count, memory_order_relaxed);
-}
-
-void vlog_live_reset(vlog_t *v)
-{
-    if (!v) return;
-    const uint32_t high = atomic_load_explicit(&v->seg_high, memory_order_acquire);
-    for (uint32_t i = 0; i < high && i < VLOG_MAX_SEGMENTS; i++)
-    {
-        atomic_store_explicit(&v->segments[i].live_bytes, 0, memory_order_relaxed);
-        atomic_store_explicit(&v->segments[i].live_count, 0, memory_order_relaxed);
-    }
 }
 
 int vlog_segment_of(vlog_t *v, vlog_id_t id, uint64_t *out_number, uint64_t *out_disk_bytes)

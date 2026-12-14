@@ -95,6 +95,46 @@ static uint64_t vlog_build_floor(vlog_t *v)
 }
 
 /**
+ * vlog_reclaim_fence_now
+ * the segment number a reclaim must stay below when the liveness it reads is restated from here
+ * on. a builder in flight now is under its own floor, and one that enters later can only write at
+ * or above the segment taking appends now, so the lower of the two covers both however soon they
+ * install their tables and leave
+ * @param v vlog handle
+ * @return the fence, which is zero while a builder that could not be described is in flight
+ */
+static uint64_t vlog_reclaim_fence_now(vlog_t *v)
+{
+    /* the active segment is read before the builders are. one that enters after it was read is
+     * either seen below or has yet to write, and whatever it writes then lands at or above this */
+    const uint32_t slot = atomic_load_explicit(&v->active_slot, memory_order_acquire);
+    const uint64_t active = v->segments[slot].number;
+
+    if (atomic_load_explicit(&v->builds_unslotted, memory_order_acquire) > 0) return 0;
+
+    const uint64_t floor = vlog_build_floor(v);
+    return floor < active ? floor : active;
+}
+
+void vlog_live_reset(vlog_t *v)
+{
+    if (!v) return;
+
+    /* taken before any hold is forgotten, and so before the caller counts a single table. a table
+     * installed after its family was counted is missing from the restatement, and its builder has
+     * given back the floor that covered it by the time the reclaim looks, so only a floor read
+     * here still knows about it */
+    atomic_store_explicit(&v->reclaim_fence, vlog_reclaim_fence_now(v), memory_order_release);
+
+    const uint32_t high = atomic_load_explicit(&v->seg_high, memory_order_acquire);
+    for (uint32_t i = 0; i < high && i < VLOG_MAX_SEGMENTS; i++)
+    {
+        atomic_store_explicit(&v->segments[i].live_bytes, 0, memory_order_relaxed);
+        atomic_store_explicit(&v->segments[i].live_count, 0, memory_order_relaxed);
+    }
+}
+
+/**
  * vlog_index_purge_segment
  * drops every index entry resolving into a segment, called as it is unlinked. the entries name
  * values nothing references, so removing them frees the map of a store's entire history of dead
@@ -150,7 +190,12 @@ int vlog_reclaim(vlog_t *v)
      * way to say which segments it might have written to */
     if (atomic_load_explicit(&v->builds_unslotted, memory_order_acquire) > 0) return VLOG_OK;
 
-    const uint64_t floor = vlog_build_floor(v);
+    /* the floors held now, and no higher than the fence the last reset took. the liveness this
+     * pass reads was counted after that reset, so a segment at or above the fence may belong to a
+     * table the count never saw */
+    uint64_t floor = vlog_build_floor(v);
+    const uint64_t fence = atomic_load_explicit(&v->reclaim_fence, memory_order_acquire);
+    if (fence < floor) floor = fence;
     int drained = 0;
 
     /* counted so a pass that frees nothing can say which condition held it back, since the three

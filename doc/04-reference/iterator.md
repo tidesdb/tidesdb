@@ -377,8 +377,9 @@ should not call it — that is most of the benefit of key/value separation.
 
 ### Errors
 
-Same as [`tidesdb_iter_key`](#tidesdb_iter_key), plus `TDB_ERR_IO` or `TDB_ERR_CORRUPTION`
-if a separated value cannot be read back.
+Same as [`tidesdb_iter_key`](#tidesdb_iter_key), plus `TDB_ERR_IO` if a separated value cannot
+be read back. An iterator reports every failure of that read as `TDB_ERR_IO`, a checksum failure
+included, where a point read tells the two apart.
 
 ## tidesdb_iter_ttl
 

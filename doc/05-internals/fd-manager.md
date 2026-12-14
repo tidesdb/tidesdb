@@ -93,7 +93,7 @@ The reader gate therefore asks one question — whether the resident total is un
 not two. An earlier design kept a second, process-wide descriptor count behind it, fed by an
 observer on every block-manager open and close. It was never armed, and cutting the budget to fit
 the process is what made it redundant rather than merely unused: the budget now sits at or below
-`ceiling - reserve`, so the resident check reaches its limit first, always.
+`ceiling - reserve`, so the resident check reaches its limit first for every open the gate admits.
 
 What that leaves uncovered is **several databases in one process**. Each cuts against the same
 ceiling independently, so together they can still exceed it. A shared count would notice, but it
@@ -129,6 +129,14 @@ flush and compaction load outlasts a single recheck, and a caller told to try ag
 the engine does not already have: its only remedy is to sleep and ask again, which is what the
 gate does on its behalf, knowing what it is waiting for.
 
+The gate is for reads made on a caller's behalf. **A compaction opens its inputs past it.** A
+merge keeps every input pinned until it ends, so a job with more inputs than the budget could
+never be admitted, and once its own inputs filled the budget nothing would be left idle for the
+reaper to close. It may therefore hold the resident total above the budget by its own input
+count for as long as it runs, which ends at its commit, when the inputs are retired and their
+descriptors close with them. The process ceiling still holds, because a key log open that meets
+`EMFILE` goes through the reaper and tries again.
+
 Only when every recheck fails does the read report **busy** — the `TDB_SOURCE_BUSY` of
 [the read path](/internals/life-of-a-read), which the public boundary translates to
 `TDB_ERR_LOCKED`. That is the exhausted case rather than the ordinary one, and it is still why
@@ -159,6 +167,11 @@ The reaper must not close a descriptor a reader is inside. An installed sstable 
 reference — the one its level set holds — and the sweep takes a second on every candidate it
 collects, so a table with no reader in flight is sitting at **both**. That total is what the
 evicting window is claimed at, and anything above it means someone is using the file.
+
+A reader does not count on the reference its caller handed it to be that someone. A table retired
+from its level set while a reader still holds it rests at the reader's reference plus the sweep's,
+which is the same total as an idle one. So every point read, every cursor and every key log sync
+takes a pin of its own on top of the reference it was given, for as long as it is inside the file.
 
 Counting only the level set's reference is not a smaller mistake than counting none: the claim is
 an exact compare-and-exchange, so a resting count named one short simply never matches, and no key

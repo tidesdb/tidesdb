@@ -260,8 +260,8 @@ bytes, or it will credit a codec with data written before it was configured.
 
 ## Recovery
 
-On open, every segment in the directory is adopted in ascending number order and its blocks are
-scanned to rebuild the id index. Appends then go to a **fresh** segment rather than extending
+On open, files holding only a block-manager header are removed, then every segment left in the
+directory is adopted in ascending number order and its blocks are scanned to rebuild the id index. Appends then go to a **fresh** segment rather than extending
 the newest recovered one, so a segment sealed before a restart stays immutable across it.
 
 Nothing is ever copied within the store, so **an id names one block for its whole life** and a

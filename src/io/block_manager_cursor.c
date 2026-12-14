@@ -211,15 +211,18 @@ uint8_t *bm_read_block_tls(const int fd, const uint64_t offset, const uint64_t e
     if (out_rc) *out_rc = TDB_ERR_IO;
     /* first pread -- header + a hint of payload in one syscall */
     const uint32_t hint = payload_hint > BM_READ_HINT_BYTES ? payload_hint : BM_READ_HINT_BYTES;
-    uint8_t *buf = bm_get_read_buf(BLOCK_MANAGER_BLOCK_HEADER_SIZE + hint);
+    /* the header and a payload share one buffer, and its size is summed in size_t. summed in the
+     * 32 bits of the size field, a value within a header of the field's limit wraps to a few
+     * bytes, the buffer is not grown for it, and the read that follows runs past the end */
+    const size_t first = (size_t)BLOCK_MANAGER_BLOCK_HEADER_SIZE + hint;
+    uint8_t *buf = first > hint ? bm_get_read_buf(first) : NULL;
     if (BM_UNLIKELY(!buf))
     {
         if (out_rc) *out_rc = TDB_ERR_MEMORY;
         return NULL;
     }
 
-    const ssize_t got =
-        bm_pread_retry(fd, buf, BLOCK_MANAGER_BLOCK_HEADER_SIZE + hint, (off_t)offset);
+    const ssize_t got = bm_pread_retry(fd, buf, first, (off_t)offset);
     if (BM_UNLIKELY(got < (ssize_t)BLOCK_MANAGER_BLOCK_HEADER_SIZE)) return NULL;
 
     const uint32_t size = decode_uint32_le_compat(buf);
@@ -250,8 +253,11 @@ uint8_t *bm_read_block_tls(const int fd, const uint64_t offset, const uint64_t e
 
     if (size > have)
     {
-        /* grow the TLS buffer if needed -- realloc preserves the bytes already read */
-        buf = bm_get_read_buf(BLOCK_MANAGER_BLOCK_HEADER_SIZE + size);
+        /* grow the TLS buffer if needed -- realloc preserves the bytes already read. where size_t
+         * is itself 32 bits the sum can still wrap, and a block that large is one this build has
+         * no buffer for */
+        const size_t whole = (size_t)BLOCK_MANAGER_BLOCK_HEADER_SIZE + size;
+        buf = whole > size ? bm_get_read_buf(whole) : NULL;
         if (BM_UNLIKELY(!buf))
         {
             if (out_rc) *out_rc = TDB_ERR_MEMORY;
@@ -483,7 +489,7 @@ int block_manager_cursor_prev(block_manager_cursor_t *cursor)
 
     /* calculate start of previous block */
     const uint64_t prev_total_size =
-        BLOCK_MANAGER_BLOCK_HEADER_SIZE + prev_block_size + BLOCK_MANAGER_FOOTER_SIZE;
+        BLOCK_MANAGER_BLOCK_HEADER_SIZE + (uint64_t)prev_block_size + BLOCK_MANAGER_FOOTER_SIZE;
     if (cursor->current_pos < prev_total_size)
     {
         return -1; /* invalid -- would underflow */
@@ -544,7 +550,7 @@ int block_manager_cursor_goto_last_before(block_manager_cursor_t *cursor, const 
 
     /* calculate start position of last block */
     const uint64_t total_block_size =
-        BLOCK_MANAGER_BLOCK_HEADER_SIZE + block_size + BLOCK_MANAGER_FOOTER_SIZE;
+        BLOCK_MANAGER_BLOCK_HEADER_SIZE + (uint64_t)block_size + BLOCK_MANAGER_FOOTER_SIZE;
     if (end_offset < total_block_size)
     {
         return -1;
@@ -614,7 +620,7 @@ int block_manager_cursor_at_last(block_manager_cursor_t *cursor)
 
     /* calculate position after current block, [size][checksum][data][footer] */
     const uint64_t total_block_size =
-        BLOCK_MANAGER_BLOCK_HEADER_SIZE + block_size + BLOCK_MANAGER_FOOTER_SIZE;
+        BLOCK_MANAGER_BLOCK_HEADER_SIZE + (uint64_t)block_size + BLOCK_MANAGER_FOOTER_SIZE;
     const uint64_t next_block_pos = cursor->current_pos + total_block_size;
 
     /* check against cached file size, no room after this block means at last */

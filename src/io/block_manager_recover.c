@@ -166,7 +166,7 @@ static uint64_t validate_scan_extent(block_manager_t *bm, uint64_t file_size, in
         if (block_size == 0) break; /* end of data; the tail is either prealloc or a hole */
 
         const uint64_t total_block_size =
-            BLOCK_MANAGER_BLOCK_HEADER_SIZE + block_size + BLOCK_MANAGER_FOOTER_SIZE;
+            BLOCK_MANAGER_BLOCK_HEADER_SIZE + (uint64_t)block_size + BLOCK_MANAGER_FOOTER_SIZE;
         if (scan_pos + total_block_size > file_size)
         {
             *corrupt = 1; /* declared size overruns the file */

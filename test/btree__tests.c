@@ -2457,6 +2457,115 @@ void bench_btree_node_sizes()
     }
 }
 
+/* enough keys that the root is an internal node, which is what the crafted offsets below name */
+#define TEST_BTREE_CRAFT_KEYS 5000
+
+/* the separator the looping node routes on, and a key on its low side */
+#define TEST_BTREE_CRAFT_SEPARATOR "m"
+#define TEST_BTREE_CRAFT_PROBE     "a"
+
+/* the first and last leaf offsets come from the sstable's footer, so a file can name an internal
+ * node there. a cursor that loaded it as a leaf read entries through arrays an internal node does
+ * not have */
+void test_btree_cursor_refuses_an_internal_node_named_as_a_leaf(void)
+{
+    (void)remove(TEST_BTREE_FILE);
+    block_manager_t *bm = NULL;
+    ASSERT_TRUE(block_manager_open(&bm, TEST_BTREE_FILE, BLOCK_MANAGER_SYNC_NONE) == 0);
+
+    btree_config_t config = {.target_node_size = BTREE_DEFAULT_NODE_SIZE};
+    btree_builder_t *builder = NULL;
+    ASSERT_TRUE(btree_builder_new(&builder, bm, &config) == 0);
+    for (int i = 0; i < TEST_BTREE_CRAFT_KEYS; i++)
+    {
+        char key[32];
+        snprintf(key, sizeof(key), "key%05d", i);
+        ASSERT_TRUE(btree_builder_add(builder, (uint8_t *)key, strlen(key) + 1, (uint8_t *)key,
+                                      strlen(key) + 1, 0, (uint64_t)i, 0, 0) == 0);
+    }
+    btree_t *built = NULL;
+    ASSERT_TRUE(btree_builder_finish(builder, &built) == 0);
+    const int64_t root_offset = built->root_offset;
+    btree_free(built);
+    btree_builder_free(builder);
+
+    btree_t *tree = NULL;
+    ASSERT_TRUE(btree_open(&tree, bm, &config, root_offset, root_offset, root_offset) == 0);
+
+    btree_node_t *root = NULL;
+    cache_entry_t *pin = NULL;
+    ASSERT_EQ(btree_node_read_cached(tree, root_offset, &root, &pin), 0);
+    ASSERT_EQ((int)root->type, BTREE_NODE_INTERNAL);
+    btree_node_done(root, pin);
+
+    btree_cursor_t *cursor = NULL;
+    ASSERT_TRUE(btree_cursor_init(&cursor, tree) == 0);
+    ASSERT_EQ(btree_cursor_goto_first(cursor), -1);
+    ASSERT_TRUE(!btree_cursor_valid(cursor));
+    ASSERT_EQ(btree_cursor_goto_last(cursor), -1);
+    ASSERT_TRUE(!btree_cursor_valid(cursor));
+
+    btree_cursor_free(cursor);
+    btree_free(tree);
+    (void)block_manager_close(bm);
+    (void)remove(TEST_BTREE_FILE);
+}
+
+/* write one internal node whose two children are both the given offset, and return where it landed
+ */
+static int64_t write_internal_node_pointing_at(block_manager_t *bm, int64_t child)
+{
+    btree_level_entry_t entries[2] = {{.key = NULL, .key_size = 0, .child_offset = child},
+                                      {.key = (uint8_t *)TEST_BTREE_CRAFT_SEPARATOR,
+                                       .key_size = sizeof(TEST_BTREE_CRAFT_SEPARATOR),
+                                       .child_offset = child}};
+    uint8_t *bytes = NULL;
+    size_t size = 0;
+    ASSERT_EQ(btree_internal_serialize(entries, 2, &bytes, &size), 0);
+
+    block_manager_block_t *block = block_manager_block_create(size, bytes);
+    free(bytes);
+    ASSERT_TRUE(block != NULL);
+    const int64_t at = block_manager_block_write(bm, block);
+    block_manager_block_free(block);
+    return at;
+}
+
+/* a child offset is whatever the file says it is, so an internal node can name itself. a descent
+ * that followed it never reached a leaf and never returned */
+void test_btree_descent_gives_up_on_a_node_that_is_its_own_child(void)
+{
+    /* the first block of a file always lands at the same offset, so one throwaway write says where
+     * the node of the real file will be before it is written */
+    (void)remove(TEST_BTREE_FILE);
+    block_manager_t *bm = NULL;
+    ASSERT_TRUE(block_manager_open(&bm, TEST_BTREE_FILE, BLOCK_MANAGER_SYNC_NONE) == 0);
+    const int64_t at = write_internal_node_pointing_at(bm, 0);
+    ASSERT_TRUE(at >= 0);
+    (void)block_manager_close(bm);
+    (void)remove(TEST_BTREE_FILE);
+
+    ASSERT_TRUE(block_manager_open(&bm, TEST_BTREE_FILE, BLOCK_MANAGER_SYNC_NONE) == 0);
+    ASSERT_TRUE(write_internal_node_pointing_at(bm, at) == at);
+
+    btree_config_t config = {.target_node_size = BTREE_DEFAULT_NODE_SIZE};
+    btree_t *tree = NULL;
+    ASSERT_TRUE(btree_open(&tree, bm, &config, at, at, at) == 0);
+
+    uint8_t *value = NULL;
+    size_t value_size = 0;
+    uint64_t vlog_offset = 0, seq = 0;
+    int64_t ttl = 0;
+    uint8_t deleted = 0;
+    ASSERT_TRUE(btree_get(tree, (const uint8_t *)TEST_BTREE_CRAFT_PROBE,
+                          sizeof(TEST_BTREE_CRAFT_PROBE), &value, &value_size, &vlog_offset, &seq,
+                          &ttl, &deleted) != 0);
+
+    btree_free(tree);
+    (void)block_manager_close(bm);
+    (void)remove(TEST_BTREE_FILE);
+}
+
 int main(int argc, char **argv)
 {
     INIT_TEST_FILTER(argc, argv);
@@ -2498,6 +2607,8 @@ int main(int argc, char **argv)
     RUN_TEST(test_btree_null_args, tests_passed);
     RUN_TEST(test_btree_ttl_entries, tests_passed);
     RUN_TEST(test_btree_vlog_offset_entries, tests_passed);
+    RUN_TEST(test_btree_cursor_refuses_an_internal_node_named_as_a_leaf, tests_passed);
+    RUN_TEST(test_btree_descent_gives_up_on_a_node_that_is_its_own_child, tests_passed);
 
     RUN_TEST(bench_btree_build, tests_passed);
     RUN_TEST(bench_btree_get, tests_passed);

@@ -751,6 +751,18 @@ int btree_node_read_cached(btree_t *tree, const int64_t offset, btree_node_t **n
                                       (uint32_t)tree->config.target_node_size);
 }
 
+int btree_leaf_read_cached(btree_t *tree, const int64_t offset, btree_node_t **node,
+                           cache_entry_t **pin)
+{
+    if (btree_node_read_cached(tree, offset, node, pin) != 0) return -1;
+    if ((*node)->type == BTREE_NODE_LEAF) return 0;
+
+    btree_node_done(*node, *pin);
+    *node = NULL;
+    *pin = NULL;
+    return -1;
+}
+
 int btree_descend_to_leaf(btree_t *tree, const uint8_t *key, const size_t key_size,
                           btree_node_t **out_node, cache_entry_t **out_pin)
 {
@@ -763,8 +775,15 @@ int btree_descend_to_leaf(btree_t *tree, const uint8_t *key, const size_t key_si
     int borrowed = node != NULL;
     if (!borrowed && btree_node_read_cached(tree, tree->root_offset, &node, &pin) != 0) return -1;
 
+    int depth = 0;
     while (node->type == BTREE_NODE_INTERNAL)
     {
+        if (++depth > BTREE_MAX_DEPTH)
+        {
+            if (!borrowed) btree_node_done(node, pin);
+            return -1;
+        }
+
         /* binary search for the child index -- find the largest i where key >= keys[i], then
          * child_idx = i + 1 (child_idx = 0 when key < keys[0]). separator keys are strictly
          * increasing and the builder never splits a key's run across leaves, so a key's whole run

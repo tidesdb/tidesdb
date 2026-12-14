@@ -130,9 +130,13 @@ int fd_manager_bm_open(fd_manager_t *fdm, block_manager_t **bm, const char *path
         {
             /* giving up after the reaper had its chances is worth saying, since it separates a
              * descriptor ceiling the engine could not clear from any other reason an open failed */
-            if (errno == EMFILE || errno == ENFILE)
+            const int open_errno = errno;
+            if (open_errno == EMFILE || open_errno == ENFILE)
                 TDB_DEBUG_LOG(TDB_LOG_ERROR, "descriptors exhausted opening %s after %d attempts",
                               path, attempt + 1);
+            /* writing that line can set errno itself, and the caller reads it to tell a ceiling it
+             * may retry past from every other reason the open failed */
+            errno = open_errno;
             return -1;
         }
         /* fd table is full but idle sstables can usually be closed -- wake the reaper and give it a

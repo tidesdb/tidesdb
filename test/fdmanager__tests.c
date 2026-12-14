@@ -6,6 +6,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
+#include <errno.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
+
+#include "../src/base/log.h"
 #include "../src/fdmanager/fdmanager.h"
 #include "test_utils.h"
 
@@ -176,6 +182,57 @@ void test_fd_manager_bm_open(void)
     remove(TEST_FDM_FILE);
 }
 
+#ifdef __linux__
+/* a sink every write to fails, so a log line written through it leaves errno set */
+#define TEST_FDM_FAILING_SINK "/dev/full"
+
+/* a caller tells a descriptor ceiling from any other failed open by errno, and the value log
+ * answers busy for the one and an io error for the other. the open logs before it gives up, and a
+ * log line that could not be written left its own errno in place of the ceiling's */
+void test_fd_manager_bm_open_keeps_the_ceiling_errno_past_its_log_line(void)
+{
+    remove(TEST_FDM_FILE);
+    fd_manager_t fdm;
+    ASSERT_EQ(fd_manager_init(&fdm, 128), 0);
+
+    block_manager_t *bm = NULL;
+    ASSERT_EQ(fd_manager_bm_open(&fdm, &bm, TEST_FDM_FILE, BLOCK_MANAGER_SYNC_NONE,
+                                 FD_LABEL_VLOG_SEGMENT),
+              0);
+    ASSERT_EQ(block_manager_close(bm), 0);
+
+    FILE *sink = fopen(TEST_FDM_FAILING_SINK, "w");
+    ASSERT_TRUE(sink != NULL);
+    const int saved_level = atomic_load(&_tidesdb_log_level);
+    tidesdb_log_set_sink(sink, 0, NULL);
+    atomic_store(&_tidesdb_log_level, TDB_LOG_ERROR);
+
+    /* no descriptor may be opened from here, which is the ceiling every open below meets */
+    struct rlimit saved_limit;
+    ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &saved_limit), 0);
+    struct rlimit no_room = saved_limit;
+    no_room.rlim_cur = 0;
+    ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &no_room), 0);
+
+    bm = NULL;
+    errno = 0;
+    const int rc = fd_manager_bm_open(&fdm, &bm, TEST_FDM_FILE, BLOCK_MANAGER_SYNC_NONE,
+                                      FD_LABEL_VLOG_SEGMENT);
+    const int seen = errno;
+
+    ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &saved_limit), 0);
+    atomic_store(&_tidesdb_log_level, saved_level);
+    tidesdb_log_set_sink(NULL, 0, NULL);
+    (void)fclose(sink);
+
+    ASSERT_EQ(rc, -1);
+    ASSERT_EQ(seen, EMFILE);
+
+    fd_manager_destroy(&fdm);
+    remove(TEST_FDM_FILE);
+}
+#endif
+
 /* the budget the engine actually runs with is cut to fit the process open-file ceiling. the
  * arithmetic is pure so it can be asked every question here rather than through whatever ceiling
  * the machine running the suite happens to have -- fd_manager_init itself takes what it is given,
@@ -300,6 +357,9 @@ int main(int argc, char **argv)
     RUN_TEST(test_fd_manager_reader_budget, tests_passed);
     RUN_TEST(test_fd_manager_reader_gate_wait_is_bounded, tests_passed);
     RUN_TEST(test_fd_manager_bm_open, tests_passed);
+#ifdef __linux__
+    RUN_TEST(test_fd_manager_bm_open_keeps_the_ceiling_errno_past_its_log_line, tests_passed);
+#endif
     RUN_TEST(test_fd_manager_io_accounted_by_label, tests_passed);
     RUN_TEST(test_fd_manager_reaper_wake_reaches_the_reaper, tests_passed);
     PRINT_TEST_RESULTS(tests_passed, tests_failed);

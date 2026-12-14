@@ -233,18 +233,112 @@ static int engine_readopt_cf_dir(tidesdb_t *db, const char *cf_dir, uint64_t cf_
 }
 
 /**
+ * engine_rebuild_forget_tables
+ * drop every table the readable part of the log lists for a family. the part that could not be
+ * read may have added and removed any of them since, so the list names files that are gone and
+ * levels that have moved, and the key logs on disk are adopted in its place
+ * @param db the database, already through the manifest open
+ * @param cf_id the family whose listed tables are dropped
+ * @return TDB_SUCCESS, or TDB_ERR_MEMORY when the list could not be copied out
+ */
+static int engine_rebuild_forget_tables(tidesdb_t *db, const uint64_t cf_id)
+{
+    const int total = tidesdb_manifest_copy_entries(db->manifest, cf_id, NULL, 0);
+    if (total <= 0) return TDB_SUCCESS;
+
+    tidesdb_manifest_entry_t *entries = malloc((size_t)total * sizeof(*entries));
+    if (!entries) return TDB_ERR_MEMORY;
+    int n = tidesdb_manifest_copy_entries(db->manifest, cf_id, entries, total);
+    if (n > total) n = total;
+    for (int i = 0; i < n; i++)
+        (void)tidesdb_manifest_remove_sstable(db->manifest, cf_id, entries[i].level, entries[i].id);
+    free(entries);
+    return TDB_SUCCESS;
+}
+
+/**
+ * engine_rebuild_take_listed
+ * copy out the families the readable part of the log still names, and drop the tables it lists
+ * for them. what it says of a family's name and configuration is the only copy of either and is
+ * kept, while what it says of the tables is replaced by the files
+ * @param db the database, already through the manifest open
+ * @param out receives the families, owned by the caller, or NULL when the log names none
+ * @param out_count receives how many
+ * @return TDB_SUCCESS or TDB_ERR_MEMORY
+ */
+static int engine_rebuild_take_listed(tidesdb_t *db, tidesdb_manifest_cf_t **out, int *out_count)
+{
+    *out = NULL;
+    *out_count = 0;
+    const int total = tidesdb_manifest_copy_cfs(db->manifest, NULL, 0);
+    if (total <= 0) return TDB_SUCCESS;
+
+    tidesdb_manifest_cf_t *cfs = malloc((size_t)total * sizeof(*cfs));
+    if (!cfs) return TDB_ERR_MEMORY;
+    int n = tidesdb_manifest_copy_cfs(db->manifest, cfs, total);
+    if (n > total) n = total;
+
+    int rc = TDB_SUCCESS;
+    for (int i = 0; i < n && rc == TDB_SUCCESS; i++)
+        rc = engine_rebuild_forget_tables(db, cfs[i].id);
+    if (rc != TDB_SUCCESS)
+    {
+        free(cfs);
+        return rc;
+    }
+    *out = cfs;
+    *out_count = n;
+    return TDB_SUCCESS;
+}
+
+/**
+ * engine_rebuild_family
+ * put one family the files name back in the catalogue and adopt its key logs. a family the
+ * readable part of the log still names keeps the name and the configuration it has there, and one
+ * the log lost is named for its id and given the defaults
+ * @param db the database, already through the manifest open
+ * @param cf_id the family a key log on disk names
+ * @param listed the families the readable part of the log names
+ * @param n_listed how many
+ * @return the number of tables adopted, or -1 when the catalogue could not be written back
+ */
+static int engine_rebuild_family(tidesdb_t *db, const uint64_t cf_id,
+                                 const tidesdb_manifest_cf_t *listed, const int n_listed)
+{
+    for (int i = 0; i < n_listed; i++)
+        if (listed[i].id == cf_id)
+            return engine_readopt_cf_dir(db, db->db_path, cf_id, listed[i].name);
+
+    /* the id is the only name left, so it becomes the family's until renamed */
+    tidesdb_column_family_config_t cc = tidesdb_default_column_family_config();
+    snprintf(cc.name, sizeof(cc.name), CF_DIR_PREFIX "%0*llu", CF_DIR_ID_DIGITS,
+             (unsigned long long)cf_id);
+
+    uint8_t *blob = NULL;
+    size_t blob_len = 0;
+    if (cf_config_serialize(&cc, &blob, &blob_len) != 0) return -1;
+    const int added = tidesdb_manifest_add_cf(db->manifest, cf_id, cc.name, blob, blob_len);
+    free(blob);
+    if (added != 0) return -1;
+
+    return engine_readopt_cf_dir(db, db->db_path, cf_id, cc.name);
+}
+
+/**
  * engine_rebuild_from_sstables
  * rebuild what the catalogue lost from the files still on disk. a manifest whose header would not
- * validate is discarded at open, and without this every sstable in the database directory would
- * be unreferenced -- present, readable, and invisible. the footer is self-describing enough to
- * adopt a file, so each one is reopened and re-registered.
+ * validate is discarded at open, and one damaged partway through keeps only what came before the
+ * damage, and without this every sstable the lost part named would be unreferenced -- present,
+ * readable, and invisible. the footer is self-describing enough to adopt a file, so each one is
+ * reopened and re-registered.
  *
- * two things the files cannot supply, and the limits they impose. a family's name lives only in
- * the manifest, and a key log carries its family's id rather than its name, so a rebuilt family is
- * named for that id and an operator renames it back; and no file records which level it sat at, so
- * every adopted sstable is placed at L1, the one tier that permits overlapping ranges. correctness
- * is unaffected -- versions resolve by sequence, not by level -- but the tree is left shallow and
- * compaction has work to do.
+ * two things the files cannot supply, and the limits they impose. a family's name and
+ * configuration live only in the manifest, and a key log carries its family's id rather than its
+ * name, so a family the readable part of the log no longer names is named for that id, given the
+ * defaults, and renamed back by an operator; and no file records which level it sat at, so every
+ * adopted sstable is placed at L1, the one tier that permits overlapping ranges, whatever the
+ * readable part of the log said of it. correctness is unaffected -- versions resolve by sequence,
+ * not by level -- but the tree is left shallow and compaction has work to do.
  * @param db the database, already through the manifest open
  * @return TDB_SUCCESS, or TDB_ERR_MEMORY when the catalogue could not be written back
  */
@@ -252,6 +346,14 @@ static int engine_rebuild_from_sstables(tidesdb_t *db)
 {
     DIR *dir = opendir(db->db_path);
     if (!dir) return TDB_SUCCESS; /* nothing to adopt is not a failure */
+
+    tidesdb_manifest_cf_t *listed = NULL;
+    int n_listed = 0;
+    if (engine_rebuild_take_listed(db, &listed, &n_listed) != TDB_SUCCESS)
+    {
+        closedir(dir);
+        return TDB_ERR_MEMORY;
+    }
 
     int families = 0, tables = 0, rc = TDB_SUCCESS, capped = 0;
     uint64_t max_cf_id = 0;
@@ -279,27 +381,7 @@ static int engine_rebuild_from_sstables(tidesdb_t *db)
         }
         seen[n_seen++] = cf_id;
 
-        char cf_dir[CF_DIR_PATH_LEN];
-        if (snprintf(cf_dir, sizeof(cf_dir), "%s", db->db_path) < 0) continue;
-
-        /* the id is the only name left, so it becomes the family's until renamed */
-        tidesdb_column_family_config_t cc = tidesdb_default_column_family_config();
-        snprintf(cc.name, sizeof(cc.name), CF_DIR_PREFIX "%0*llu", CF_DIR_ID_DIGITS,
-                 (unsigned long long)cf_id);
-
-        uint8_t *blob = NULL;
-        size_t blob_len = 0;
-        if (cf_config_serialize(&cc, &blob, &blob_len) != 0)
-        {
-            rc = TDB_ERR_MEMORY;
-            break;
-        }
-        if (tidesdb_manifest_add_cf(db->manifest, cf_id, cc.name, blob, blob_len) != 0)
-            rc = TDB_ERR_MEMORY;
-        free(blob);
-        if (rc != TDB_SUCCESS) break;
-
-        const int n = engine_readopt_cf_dir(db, cf_dir, cf_id, cc.name);
+        const int n = engine_rebuild_family(db, cf_id, listed, n_listed);
         if (n < 0)
         {
             rc = TDB_ERR_MEMORY;
@@ -310,22 +392,23 @@ static int engine_rebuild_from_sstables(tidesdb_t *db)
         tables += n;
     }
     closedir(dir);
+    free(listed);
     if (rc != TDB_SUCCESS) return rc;
-    if (families == 0) return TDB_SUCCESS;
+    if (families == 0 && n_listed == 0) return TDB_SUCCESS;
 
     /* the cf-id allocator has to resume past every id adopted, or a family created later reuses one
      * and inherits its files. the high-water is raised, never lowered, so passing the largest
      * adopted id plus one is safe whatever the manifest already held */
-    tidesdb_manifest_update_next_cf_id(db->manifest, max_cf_id + 1);
+    if (families > 0) tidesdb_manifest_update_next_cf_id(db->manifest, max_cf_id + 1);
 
     if (tidesdb_manifest_commit(db->manifest, db->manifest->path, engine_durable_writes(db)) != 0)
         return TDB_ERR_IO;
 
     TDB_DEBUG_LOG(
         TDB_LOG_WARN,
-        "manifest was unreadable, rebuilt %d families and %d sstables from disk at L1; "
-        "families are named for their id and carry the default configuration until renamed",
-        families, tables);
+        "manifest was unreadable, rebuilt %d families and %d sstables from disk at L1, %d "
+        "families kept the name and configuration the log still held",
+        families, tables, n_listed);
     if (capped)
         TDB_DEBUG_LOG(
             TDB_LOG_ERROR,

@@ -160,17 +160,20 @@ Two cases, both self-healing:
   family id its filename carries.
   Without that step the sstables would still be there and still be readable, and nothing would
   reference them.
-- **Corruption partway through** — the readable prefix is kept and the log is immediately
-  rewritten as a clean snapshot, discarding the unreadable remainder.
+- **Corruption partway through** — what came before the damage is kept for the one thing only the
+  manifest holds, each family's name and configuration. The tables it lists are not kept: the part
+  that could not be read may have added and removed any of them, so they are dropped and the files
+  on disk adopted as above. The log is then rewritten as a clean snapshot.
 
 The rebuild recovers what the files carry and no more, which sets two limits worth knowing before
 you rely on it:
 
-- **A family comes back named for its id** — the zero-padded `cf_` form rather than the name you
-  gave it — because the name lived only in the manifest, while a key log carries its family's id
-  in its own filename. Rename it back with
-  [`tidesdb_rename_column_family`](/reference/column-family#tidesdb_rename_column_family).
-- **A family comes back on default configuration**, for the same reason, and **every adopted
+- **A family the manifest no longer names comes back named for its id** — the zero-padded `cf_`
+  form rather than the name you gave it — because the name lived only in the manifest, while a key
+  log carries its family's id in its own filename. Rename it back with
+  [`tidesdb_rename_column_family`](/reference/column-family#tidesdb_rename_column_family). A family
+  named in a part of the log that could still be read keeps its name.
+- **Such a family comes back on default configuration**, for the same reason, and **every adopted
   sstable is placed at L1**, because no file records the level it sat at. L1 is the one tier whose
   members may overlap, so it is the only placement that cannot be wrong. Versions resolve by
   sequence rather than by level, so this costs compaction work rather than correctness.

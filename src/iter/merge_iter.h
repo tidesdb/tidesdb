@@ -42,6 +42,9 @@
  * ran out. a source that cannot read reports itself invalid, which is indistinguishable from
  * exhaustion, and the merge would drop the rest of its entries without it. NULL for a source that
  * reads from memory and cannot fail this way
+ * @param read_busy whether a failure read_failed reports was back pressure rather than a read that
+ * went wrong, a table the descriptor budget would not let the source open. the merge reports it as
+ * busy so the caller waits and asks again. NULL for a source that opens nothing as it walks
  * @param covers the newest interval tombstone this source holds that covers a key, at or below the
  * snapshot. asked of every source rather than only the one the key came from, since an interval in
  * one source deletes keys held by another -- and asked here, inside the merge, so the sources the
@@ -62,6 +65,7 @@ typedef struct
                 const uint8_t **value, size_t *value_size, uint64_t *vlog_offset, int64_t *ttl,
                 uint8_t *deleted);
     int (*read_failed)(void *ctx);
+    int (*read_busy)(void *ctx);
     int (*covers)(void *ctx, const uint8_t *key, size_t key_size, uint64_t snapshot,
                   uint64_t *out_seq);
     void *ctx;

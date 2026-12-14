@@ -257,15 +257,19 @@ static int merge_advance_raw(merge_iter_t *it, merge_dir_t dir)
     return TDB_SUCCESS;
 }
 
-/* whether any source stopped on a read failure rather than on exhaustion */
+/* whether any source stopped on a read failure rather than on exhaustion, and what to call it: io
+ * for a read that went wrong, busy when every source that stopped did so on back pressure */
 static int merge_any_read_failed(const merge_iter_t *it)
 {
+    int rc = TDB_SUCCESS;
     for (int i = 0; i < it->n_sources; i++)
     {
         const merge_source_t *s = &it->sources[i];
-        if (s->read_failed && s->read_failed(s->ctx)) return 1;
+        if (!s->read_failed || !s->read_failed(s->ctx)) continue;
+        if (!s->read_busy || !s->read_busy(s->ctx)) return TDB_ERR_IO;
+        rc = TDB_ERR_BUSY;
     }
-    return 0;
+    return rc;
 }
 
 /* find the next visible key in the scan direction, skipping keys with no version at or below the
@@ -297,14 +301,16 @@ static int merge_advance_inner(merge_iter_t *it, merge_dir_t dir)
 /* advance, then refuse to pass off a stream a source dropped out of. a source that could not read
  * reports itself invalid, so the merge would otherwise treat its remaining entries as absent and
  * return a short scan as if it were complete -- the same failure the point read resolves by
- * retrying, reported here as io so the caller knows the scan is not the whole answer */
+ * retrying, reported here as io so the caller knows the scan is not the whole answer, or as busy
+ * when all that stopped a source was a table it could not open yet */
 static int merge_advance(merge_iter_t *it, merge_dir_t dir)
 {
     const int rc = merge_advance_inner(it, dir);
-    if (merge_any_read_failed(it))
+    const int failed = merge_any_read_failed(it);
+    if (failed != TDB_SUCCESS)
     {
         it->positioned = 0;
-        return TDB_ERR_IO;
+        return failed;
     }
     return rc;
 }

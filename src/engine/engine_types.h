@@ -304,9 +304,11 @@ struct tidesdb_snapshot_t
  * @param covered non-zero once a positioning call has run, so there is a footprint to record
  * @param lo the inclusive lower bound of what the scan covered so far, owned
  * @param lo_size length of lo
+ * @param lo_cap bytes allocated behind lo, so a bound that fits is written in place
  * @param hi the exclusive upper bound of what the scan covered so far, owned; meaningful only while
  *           hi_open is zero
  * @param hi_size length of hi
+ * @param hi_cap bytes allocated behind hi
  * @param hi_open non-zero once the scan ran past the last key, so the footprint is open above
  * @param bound_lo the range lower bound the iterator was created with, owned, NULL for none; a scan
  *                 that runs off the front covered from here rather than from the first key there is
@@ -329,8 +331,10 @@ struct tidesdb_iter_t
     int covered;
     uint8_t *lo;
     size_t lo_size;
+    size_t lo_cap;
     uint8_t *hi;
     size_t hi_size;
+    size_t hi_cap;
     int hi_open;
     uint8_t *bound_lo;
     size_t bound_lo_size;

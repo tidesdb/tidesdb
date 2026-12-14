@@ -16,6 +16,7 @@
 #include "../src/engine/engine.h"          /* engine_vlog_gc, for a direct value-log reclaim */
 #include "../src/engine/engine_internal.h" /* ENGINE_FIRST_WAL_GENERATION */
 #include "../src/engine/engine_types.h"
+#include "../src/io/block_manager.h"  /* the frame sizes, for landing rot inside a manifest block */
 #include "../src/manifest/manifest.h" /* the inner txn a prefix delete is buffered on */
 #include "../src/txn/mvcc.h"          /* TDB_MVCC_COMMIT_RING_SIZE, the eviction window */
 #include "../src/txn/mvcc_internal.h" /* backup_bound, the physical-cut admission gate */
@@ -1577,6 +1578,107 @@ void test_engine_rebuilds_catalogue_from_sstables(void)
     ASSERT_TRUE(fresh != NULL);
     ASSERT_EQ(tidesdb_get_cf_stats(fresh, &st), TDB_SUCCESS);
     ASSERT_EQ(st.total_keys, 0);
+
+    ASSERT_EQ(tidesdb_close(db), TDB_SUCCESS);
+    (void)remove_directory(ENGINE_TEST_DB_DIR);
+}
+
+/* where the rot below lands. the manifest's first block names the family and each flush appends
+ * one, so the third block is the second flush, with the merge and everything after it behind it */
+#define ENGINE_TEST_ROT_BLOCK        2
+#define ENGINE_TEST_ROT_PAYLOAD_BYTE 10
+#define ENGINE_TEST_ROT_BIT          0x04
+#define ENGINE_TEST_ROT_BUF          (64 * 1024)
+#define ENGINE_TEST_ROT_KEYS         40
+#define ENGINE_TEST_ROT_FLUSHES      3
+
+/* turn one bit over inside the payload of a manifest block and leave its frame whole, which is
+ * damage inside the file rather than a torn end */
+static void engine_test_rot_manifest_block(const char *db_path, const int block)
+{
+    char path[ENGINE_TEST_PATH_MAX];
+    snprintf(path, sizeof(path), "%s%sMANIFEST", db_path, PATH_SEPARATOR);
+    unsigned char *buf = malloc(ENGINE_TEST_ROT_BUF);
+    ASSERT_TRUE(buf != NULL);
+
+    FILE *f = tdb_fopen(path, "rb");
+    ASSERT_TRUE(f != NULL);
+    const size_t n = fread(buf, 1, ENGINE_TEST_ROT_BUF, f);
+    fclose(f);
+    ASSERT_TRUE(n > BLOCK_MANAGER_HEADER_SIZE && n < ENGINE_TEST_ROT_BUF);
+
+    size_t at = BLOCK_MANAGER_HEADER_SIZE;
+    for (int i = 0; i < block; i++)
+        at += BLOCK_MANAGER_BLOCK_HEADER_SIZE + decode_uint32_le_compat(buf + at) +
+              BLOCK_MANAGER_FOOTER_SIZE;
+    at += BLOCK_MANAGER_BLOCK_HEADER_SIZE + ENGINE_TEST_ROT_PAYLOAD_BYTE;
+    ASSERT_TRUE(at < n);
+    buf[at] ^= ENGINE_TEST_ROT_BIT;
+
+    f = tdb_fopen(path, "wb");
+    ASSERT_TRUE(f != NULL);
+    ASSERT_EQ(fwrite(buf, 1, n, f), n);
+    fclose(f);
+    free(buf);
+}
+
+/* a manifest damaged partway through keeps what came before the damage. the family's name and its
+ * configuration are in that part, and they are the only copy, so the rebuild keeps them rather
+ * than naming the family for its id. what that part lists as the family's tables is not kept: a
+ * merge recorded behind the damage has since replaced them, so the files are adopted instead and
+ * nothing the catalogue lists is a file that is gone */
+void test_engine_rebuild_keeps_the_family_the_readable_log_names(void)
+{
+    (void)remove_directory(ENGINE_TEST_DB_DIR);
+    char db_path[] = ENGINE_TEST_DB_DIR;
+    tidesdb_config_t cfg = engine_test_config(db_path);
+    tidesdb_t *db = NULL;
+    ASSERT_EQ(tidesdb_open(&cfg, &db), TDB_SUCCESS);
+    tidesdb_column_family_config_t cc = tidesdb_default_column_family_config();
+    cc.default_isolation_level = TDB_ISOLATION_SNAPSHOT;
+    ASSERT_EQ(tidesdb_create_column_family(db, "kv", &cc), TDB_SUCCESS);
+    tidesdb_column_family_t *cf = tidesdb_get_column_family(db, "kv");
+    ASSERT_TRUE(cf != NULL);
+
+    int written = 0;
+    for (int flush = 0; flush < ENGINE_TEST_ROT_FLUSHES; flush++)
+    {
+        for (int i = 0; i < ENGINE_TEST_ROT_KEYS; i++) engine_stats_write(db, cf, written++, 0);
+        ASSERT_EQ(tidesdb_flush_memtable(db), TDB_SUCCESS);
+    }
+    ASSERT_EQ(engine_test_compact(db, cf), TDB_SUCCESS);
+    ASSERT_TRUE(engine_test_await_not_compacting(cf));
+    for (int i = 0; i < ENGINE_TEST_ROT_KEYS; i++) engine_stats_write(db, cf, written++, 0);
+    ASSERT_EQ(tidesdb_flush_memtable(db), TDB_SUCCESS);
+    ASSERT_EQ(tidesdb_close(db), TDB_SUCCESS);
+
+    engine_test_rot_manifest_block(db_path, ENGINE_TEST_ROT_BLOCK);
+
+    tidesdb_config_t cfg2 = engine_test_config(db_path);
+    ASSERT_EQ(tidesdb_open(&cfg2, &db), TDB_SUCCESS);
+
+    /* the family is still the one that was created, by name and by what it was configured with */
+    ASSERT_TRUE(tidesdb_get_column_family(db, "cf_0000000000") == NULL);
+    tidesdb_column_family_t *kept = tidesdb_get_column_family(db, "kv");
+    ASSERT_TRUE(kept != NULL);
+    ASSERT_EQ((int)cf_config_default_isolation((cf_t *)kept), (int)TDB_ISOLATION_SNAPSHOT);
+
+    /* every key written reads back */
+    for (int i = 0; i < written; i++)
+    {
+        char key[16], val[16];
+        snprintf(key, sizeof(key), "key%05d", i);
+        snprintf(val, sizeof(val), "val%05d", i);
+        engine_assert_committed(db, kept, key, val);
+    }
+
+    /* and the catalogue lists the tables the family holds and no other */
+    tidesdb_cf_stats_t st;
+    ASSERT_EQ(tidesdb_get_cf_stats(kept, &st), TDB_SUCCESS);
+    int held = 0;
+    for (int level = 0; level < st.num_levels; level++) held += st.level_num_sstables[level];
+    ASSERT_TRUE(held > 0);
+    ASSERT_EQ(tidesdb_manifest_copy_entries(db->manifest, ((cf_t *)kept)->cf_id, NULL, 0), held);
 
     ASSERT_EQ(tidesdb_close(db), TDB_SUCCESS);
     (void)remove_directory(ENGINE_TEST_DB_DIR);
@@ -7999,6 +8101,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_engine_klog_encoding_stats_are_per_pipeline, tests_passed);
     RUN_TEST(test_engine_wal_descriptor_accounting_balances, tests_passed);
     RUN_TEST(test_engine_rebuilds_catalogue_from_sstables, tests_passed);
+    RUN_TEST(test_engine_rebuild_keeps_the_family_the_readable_log_names, tests_passed);
     RUN_TEST(test_engine_txn_timeout_expires, tests_passed);
     RUN_TEST(test_engine_txn_timeout_config_default, tests_passed);
     RUN_TEST(test_engine_cf_id_not_reused_after_drop_reopen, tests_passed);

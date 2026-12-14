@@ -119,12 +119,22 @@ int tidesdb_writeset_lookup(const tidesdb_writeset_t *ws, uint32_t cf_index, con
                             size_t key_size, tidesdb_writeset_op_t *out);
 
 /**
+ * tidesdb_writeset_points_distinct
+ * whether every point write the set holds is of a different key, so none of them is an older write
+ * of a key a later one writes again. the key list keeps one node per key however many times it was
+ * written, so the count of its nodes against the count of point writes says so without a lookup
+ * @param ws the write set
+ * @return non-zero when no key was written twice, 0 when one was or ws is NULL
+ */
+int tidesdb_writeset_points_distinct(const tidesdb_writeset_t *ws);
+
+/**
  * tidesdb_writeset_keys
  * the key list, for a scan to walk with a cursor: family-prefixed keys, each holding one version
  * per write of it, newest first, whose value is the position of that write. borrowed, valid until
  * the set is freed; the positions it holds are read back through tidesdb_writeset_op_at
  * @param ws the write set
- * @return the key list, or NULL if ws is NULL
+ * @return the key list, or NULL if ws is NULL or holds no op yet, since the first op makes it
  */
 skip_list_t *tidesdb_writeset_keys(const tidesdb_writeset_t *ws);
 

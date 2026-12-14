@@ -25,6 +25,7 @@
  * that is linux-and-glibc only. everything else here builds anywhere the library does */
 #if defined(__linux__) && defined(__GLIBC__)
 #include <execinfo.h> /* backtrace, for the stall tracer */
+#include <sched.h>    /* sched_setaffinity, for placing the workers */
 #include <signal.h>
 
 #define BENCH_HAVE_STALL_TRACE 1
@@ -235,6 +236,23 @@ static void bench_report_hist(const char *name, const char *kind, const bench_hi
 
 /* ===== runner ===== */
 
+/* put the calling worker on the cpu the run named for it, when it named any. placing threads is a
+ * linux-and-glibc call here, and elsewhere the flag is accepted and does nothing */
+static void bench_pin_worker(const bench_thread_t *t)
+{
+#if defined(__linux__) && defined(__GLIBC__)
+    if (t->cfg->n_worker_cpus <= 0) return;
+    const int cpu = t->cfg->worker_cpus[t->id % t->cfg->n_worker_cpus];
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    if (sched_setaffinity(0, sizeof(set), &set) != 0)
+        fprintf(stderr, "worker %d could not be placed on cpu %d\n", t->id, cpu);
+#else
+    (void)t;
+#endif
+}
+
 static void *bench_worker_entry(void *arg)
 {
 #ifdef BENCH_HAVE_STALL_TRACE
@@ -252,6 +270,7 @@ static void *bench_worker_entry(void *arg)
     }
 #endif
     bench_thread_t *t = (bench_thread_t *)arg;
+    bench_pin_worker(t);
     /* spin on the start gate so every worker begins together without pthread_barrier, which the
      * Windows threading shim does not provide */
     while (!atomic_load_explicit(t->go, memory_order_acquire)) cpu_pause();
@@ -480,6 +499,23 @@ static void bench_config_defaults(bench_config_t *c)
     c->log_level = TDB_LOG_INFO;
 }
 
+/* read a comma-separated list of cpu numbers into the config, stopping at the first entry that is
+ * not a number or at the bound */
+static void bench_parse_worker_cpus(bench_config_t *c, const char *val)
+{
+    c->n_worker_cpus = 0;
+    const char *p = val;
+    while (*p && c->n_worker_cpus < BENCH_MAX_WORKER_CPUS)
+    {
+        char *end = NULL;
+        const long cpu = strtol(p, &end, 10);
+        if (end == p || cpu < 0) break;
+        c->worker_cpus[c->n_worker_cpus++] = (int)cpu;
+        p = *end == ',' ? end + 1 : end;
+        if (*end != ',' && *end != '\0') break;
+    }
+}
+
 /* apply one --key=value flag to the config, returning 0 when recognized */
 static int bench_apply_flag(bench_config_t *c, const char *key, const char *val)
 {
@@ -535,6 +571,8 @@ static int bench_apply_flag(bench_config_t *c, const char *key, const char *val)
         c->vlog_segment_mb = atoi(val);
     else if (!strcmp(key, "stall_trace_ms"))
         c->stall_trace_ms = atoi(val);
+    else if (!strcmp(key, "worker_cpus"))
+        bench_parse_worker_cpus(c, val);
     else if (!strcmp(key, "flush_threads"))
         c->flush_threads = atoi(val);
     else if (!strcmp(key, "compaction_threads"))
@@ -853,6 +891,7 @@ int main(int argc, char **argv)
             "    share of ops that write one, for the mixedlarge and deletewhilereadlarge runs\n"
             "  [--sample_interval_ms=N] [--sync=0|1|2] [--memtable_size=B] [--cache_size=B]\n"
             "  [--l0_stall=N] [--max_open_sstables=N] [--vlog_segment_mb=N] [--stall_trace_ms=N]\n"
+            "  [--worker_cpus=A,B,...] pin the workers to these cpus, one each in turn\n"
             "  [--flush_threads=N] [--compaction_threads=N]\n"
             "  [--bloom=0|1] [--bloom_fpr=F] [--isolation=0..4] [--dir=PATH]\n"
             "  [--fresh=0|1] [--cleanup=0|1]  remove the store dir before / after the run\n"

@@ -88,11 +88,14 @@ int cf_config_validate(const tidesdb_column_family_config_t *cfg,
             if (tidesdb_encoding_find_by_id(reg, cfg->encoding_pipeline[i]) == NULL) return -1;
     }
 
-    /* a bloom filter needs a false-positive rate strictly inside (0, 1) */
-    if (cfg->enable_bloom_filter && (cfg->bloom_fpr <= 0.0 || cfg->bloom_fpr >= 1.0)) return -1;
+    /* a bloom filter needs a false-positive rate strictly inside (0, 1). both ranges here are asked
+     * as what the value must be rather than what it must not, since a value that is not a number
+     * is neither below a bound nor above it and would pass a test for being outside */
+    if (cfg->enable_bloom_filter && !(cfg->bloom_fpr > 0.0 && cfg->bloom_fpr < 1.0)) return -1;
 
     /* the tombstone density trigger is a ratio in [0, 1]; 0 disables it */
-    if (cfg->tombstone_density_trigger < 0.0 || cfg->tombstone_density_trigger > 1.0) return -1;
+    if (!(cfg->tombstone_density_trigger >= 0.0 && cfg->tombstone_density_trigger <= 1.0))
+        return -1;
 
     /* the isolation level indexes behaviour rather than merely describing it -- the commit path
      * compares it against snapshot isolation to decide whether a write takes a reservation at all

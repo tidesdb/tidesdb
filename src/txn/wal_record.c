@@ -137,6 +137,9 @@ int tidesdb_wal_cursor_next(tidesdb_wal_cursor_t *c, tidesdb_wal_entry_t *out)
 
     uint64_t cf_index = 0, seq = 0, key_size = 0, value_size = 0;
     if (cursor_varint(c, &cf_index) != 0) return -1;
+    /* the encoder only ever writes an index that fits the field below. a wider one is damage, and
+     * narrowing it would apply the entry to whichever family the low bits happen to name */
+    if (cf_index > UINT32_MAX) return -1;
     if (cursor_varint(c, &seq) != 0) return -1;
     if (cursor_varint(c, &key_size) != 0) return -1;
     if (cursor_varint(c, &value_size) != 0) return -1;

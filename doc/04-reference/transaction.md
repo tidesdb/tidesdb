@@ -52,9 +52,8 @@ two levels; one that does should retry a refused commit there as it would at any
 The three above it each check something different. Repeatable read validates its **read set**: a
 commit fails if any key it recorded a read for has a newer version, committed or in flight below
 it, or if a key appeared inside a range one of its iterators covered. Snapshot instead claims every
-key it **writes** on a first-committer-wins basis, validated against the version the transaction
-actually read, so a write-write race loses at commit rather than silently overwriting — but it does
-not check reads. Serializable does both. **Any code using a level above read-committed must handle
+key it **writes** on a first-committer-wins basis, validated from the transaction's snapshot, so a
+write-write race loses at commit rather than silently overwriting — but it does not check reads. Serializable does both. **Any code using a level above read-committed must handle
 `TDB_ERR_CONFLICT` by retrying the whole transaction.**
 
 ## tidesdb_txn_begin
@@ -432,10 +431,10 @@ int tidesdb_txn_get(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uint8
 
 ### Description
 
-Reads at the transaction's snapshot and **records the read into the conflict footprint**.
-Under snapshot and serializable isolation this is what makes a later write to the same key
-validate against the version actually read rather than against the snapshot, so a
-read-modify-write is checked properly.
+Reads at the transaction's snapshot and **records the read into the conflict footprint**, which
+repeatable read and serializable validate at commit: the commit fails if a key recorded here has a
+newer version by then. A later write to the same key is validated from the snapshot whether or not
+the key was read, so a read-modify-write is checked at snapshot isolation without the record.
 
 Sees the transaction's own buffered writes first, then the committed state at the snapshot.
 
@@ -530,8 +529,9 @@ a concurrent insert of a *different* key is irrelevant.
 Ownership is the same: free `*value` with
 [`tidesdb_free`](/reference/database#tidesdb_free).
 
-Using this where the read *does* feed a write weakens the guarantee to blind-write
-semantics at snapshot isolation. If the value read decides what you write, use
+Under repeatable read and serializable an untracked read is not validated at commit, so a
+decision made on it is not protected against a concurrent change to that key unless the
+transaction also writes it. If the value read decides what you write to another key, use
 [`tidesdb_txn_get`](#tidesdb_txn_get).
 
 ### Errors

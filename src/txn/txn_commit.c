@@ -92,6 +92,10 @@ static int txn_mark_superseded(tidesdb_writeset_t *ws, const int n, unsigned cha
     int *ranges = malloc((size_t)n * sizeof(*ranges));
     if (!ranges) return -1;
 
+    /* a batch that writes no key twice has no point write a later point write covers, which is the
+     * common batch, and knowing it up front spares a descent of the key list for every op */
+    const int distinct = tidesdb_writeset_points_distinct(ws);
+
     int nranges = 0;
     for (int i = n - 1; i >= 0; i--)
     {
@@ -108,7 +112,7 @@ static int txn_mark_superseded(tidesdb_writeset_t *ws, const int n, unsigned cha
 
         if (op.flags & TDB_WAL_ENTRY_RANGE_DELETE)
             ranges[nranges++] = i;
-        else if (!sup)
+        else if (!sup && !distinct)
             sup = tidesdb_writeset_newest(ws, op.cf_index, op.key, op.key_size) != i;
         superseded[i] = (unsigned char)sup;
     }
@@ -273,14 +277,6 @@ static int txn_probe_range_newer(const tidesdb_source_t *sources, int num_source
             cpu_yield();
     }
     return TDB_ERR_IO;
-}
-
-/* whether the level validates what it read at commit -- repeatable read and serializable. snapshot
- * keeps a read set for the version its writes are validated against, and validates no read */
-static int txn_validates_reads(const tdb_txn_t *txn)
-{
-    return txn->isolation == TDB_ISOLATION_REPEATABLE_READ ||
-           txn->isolation == TDB_ISOLATION_SERIALIZABLE;
 }
 
 /**

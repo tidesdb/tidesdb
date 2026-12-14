@@ -202,14 +202,20 @@ static int cf_iter_collect_ssts(cf_iter_t *it, cf_t *cf)
 
 /* the sources the sstables make: each L1 table one of its own, since L1 tables overlap, and each
  * deeper level one for its whole run when it holds more than one table, so a seek descends only the
- * table that can hold the key. returns the number of sources written, or -1 on allocation failure
+ * table that can hold the key. a table that is a source of its own gets its cursor here, and a run
+ * makes each of its cursors when the walk first reaches that table. the number of sources written
+ * goes to out_n
+ * @return TDB_SUCCESS, TDB_ERR_MEMORY, or what a cursor that could not be made reported, which is
+ * busy when the descriptor budget refused it and so retryable back pressure, nothing like a read
+ * that failed
  */
-static int cf_iter_table_sources(cf_iter_t *it, merge_source_t *out)
+static int cf_iter_table_sources(cf_iter_t *it, merge_source_t *out, int *out_n)
 {
+    *out_n = 0;
     if (it->n_ssts > 0)
     {
         it->runs = calloc((size_t)it->n_ssts, sizeof(*it->runs));
-        if (!it->runs) return -1;
+        if (!it->runs) return TDB_ERR_MEMORY;
     }
     int n = 0, runs = 0;
     for (int i = 0; i < it->n_ssts;)
@@ -218,12 +224,18 @@ static int cf_iter_table_sources(cf_iter_t *it, merge_source_t *out)
         if (it->levels[i] > LEVEL_SET_L1)
             while (end < it->n_ssts && it->levels[end] == it->levels[i]) end++;
         if (end - i > 1)
-            level_merge_source(&it->runs[runs++], &it->ssts[i], &it->iters[i], end - i, &out[n++]);
+            level_merge_source(&it->runs[runs++], &it->ssts[i], &it->iters[i], end - i,
+                               CF_ITER_USE_CACHE, &out[n++]);
         else
+        {
+            const int rc = sstable_iter_new(it->ssts[i], CF_ITER_USE_CACHE, &it->iters[i]);
+            if (rc != TDB_SUCCESS) return rc;
             sstable_merge_source(it->iters[i], &out[n++]);
+        }
         i = end;
     }
-    return n;
+    *out_n = n;
+    return TDB_SUCCESS;
 }
 
 static int cf_iter_build(cf_iter_t *it, cf_t *cf, uint64_t snapshot)
@@ -255,17 +267,9 @@ static int cf_iter_build(cf_iter_t *it, cf_t *cf, uint64_t snapshot)
                                    (uint32_t)cf->cf_id, snapshot);
         memtable_merge_source(&it->views[i], &it->sources[ws_off + i]);
     }
-    for (int i = 0; i < it->n_ssts; i++)
-    {
-        /* carry the sstable's own result out rather than calling every failure an i/o error. it
-         * reports a reader budget it cannot honour as busy, which is retryable back pressure and
-         * nothing like a read that failed, and a caller told i/o has no way to tell the two apart
-         */
-        const int rc = sstable_iter_new(it->ssts[i], CF_ITER_USE_CACHE, &it->iters[i]);
-        if (rc != TDB_SUCCESS) return rc;
-    }
-    const int tables = cf_iter_table_sources(it, &it->sources[ws_off + it->n_mts]);
-    if (tables < 0) return TDB_ERR_MEMORY;
+    int tables = 0;
+    const int rc = cf_iter_table_sources(it, &it->sources[ws_off + it->n_mts], &tables);
+    if (rc != TDB_SUCCESS) return rc;
     return merge_iter_new(it->sources, ws_off + it->n_mts + tables, snapshot, MERGE_ITER_RESOLVE,
                           &it->merge);
 }

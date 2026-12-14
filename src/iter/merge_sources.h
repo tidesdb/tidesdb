@@ -37,19 +37,25 @@ void sstable_merge_source(sstable_iter_t *it, merge_source_t *out);
  * one level below L1 read as a single source, a run of sstables sorted by key that never overlap,
  * with one of its cursors positioned at a time
  * @param ssts the run's sstables in key order, borrowed
- * @param iters one cursor per sstable, parallel to ssts, borrowed
+ * @param iters one cursor slot per sstable, parallel to ssts, borrowed. a slot is empty until the
+ * walk first reaches its table, and the cursor made then is left in the slot for its owner to free
  * @param n how many
+ * @param use_cache whether the cursors made here read through the node cache
  * @param cur the positioned table, -1 before the first and n past the last
  * @param failed non-zero when a read in the run failed since the last seek, so the merge learns of
  * it however the walk moved on
+ * @param busy non-zero when that failure was a cursor the descriptor budget would not let open,
+ * which is back pressure to wait out rather than a read that failed
  */
 typedef struct
 {
     sstable_t *const *ssts;
-    sstable_iter_t *const *iters;
+    sstable_iter_t **iters;
     int n;
+    int use_cache;
     int cur;
     int failed;
+    int busy;
 } level_merge_source_t;
 
 /**
@@ -59,12 +65,14 @@ typedef struct
  * sorted by key and must not overlap, which every level below L1 guarantees
  * @param s the state to keep, owned by the caller and kept in place for the source's life
  * @param ssts the level's sstables in key order
- * @param iters one cursor per sstable, parallel to ssts
+ * @param iters one cursor slot per sstable, parallel to ssts, each empty or holding a cursor over
+ * its table. the source fills an empty slot when the walk first reaches that table
  * @param n how many, at least one
+ * @param use_cache whether a cursor the source makes reads through the node cache
  * @param out the source to fill
  */
-void level_merge_source(level_merge_source_t *s, sstable_t *const *ssts,
-                        sstable_iter_t *const *iters, int n, merge_source_t *out);
+void level_merge_source(level_merge_source_t *s, sstable_t *const *ssts, sstable_iter_t **iters,
+                        int n, int use_cache, merge_source_t *out);
 
 /* stack room for the prefixed form of a key while a memtable view is asked about its intervals */
 #define MERGE_SOURCE_PREFIXED_KEY_STACK 128

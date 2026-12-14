@@ -491,6 +491,38 @@ void test_cf_iter_level_seek_descends_one_table(void)
     cfi_db_close(&db);
 }
 
+/* building an iterator over a level makes no cursor into its tables. a cursor reads its table's
+ * root as it is made, so one made per table up front touched the cache once for each, and an
+ * iterator a short scan was about to use paid for the whole level before it read a key */
+void test_cf_iter_level_makes_no_cursor_until_the_walk_reaches_a_table(void)
+{
+    cfi_db_t db;
+    cfi_db_open(&db);
+    cf_t *cf = cfi_make_cf(&db);
+    _Atomic(uint64_t) next_id;
+    flush_ctx_t fx;
+    memset(&fx, 0, sizeof(fx));
+    cf_t *cfs[1];
+    tidesdb_l0_t *l0 = cfi_build_banded_level(&db, cf, &next_id, &fx, cfs, 0);
+
+    const uint64_t before = cfi_cache_touches(db.cache);
+    cf_iter_t *it = NULL;
+    ASSERT_EQ(cf_iter_new(cf, l0, UINT64_MAX, NULL, &it), TDB_SUCCESS);
+    ASSERT_EQ(cfi_cache_touches(db.cache), before);
+
+    /* and the walk still reaches every table, each cursor made as it gets there */
+    static char got[CFI_BANDS * CFI_KEYS_PER_BAND * (CFI_BAND_KEY_LEN + 4)];
+    static char want[sizeof(got)];
+    collect(it, 1, got, sizeof(got));
+    cfi_expected_bands(1, 0, want, sizeof(want));
+    ASSERT_EQ(strcmp(got, want), 0);
+    cf_iter_free(it);
+
+    tidesdb_l0_destroy(l0);
+    cf_free(cf);
+    cfi_db_close(&db);
+}
+
 /* an interval one table of a level carries hides keys another table of the same level holds, so a
  * level read as one source asks every table of it about intervals, not only the one a seek picked
  */
@@ -993,6 +1025,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_cf_iter_level_reads_as_one_source_in_both_directions, tests_passed);
     RUN_TEST(test_cf_iter_level_seeks_land_in_the_right_table, tests_passed);
     RUN_TEST(test_cf_iter_level_seek_descends_one_table, tests_passed);
+    RUN_TEST(test_cf_iter_level_makes_no_cursor_until_the_walk_reaches_a_table, tests_passed);
     RUN_TEST(test_cf_iter_level_interval_in_one_table_hides_keys_in_another, tests_passed);
     RUN_TEST(test_cf_iter_spilled_value_reports_offset_not_stale_bytes, tests_passed);
     RUN_TEST(test_cf_iter_scan_resolves_by_sequence_where_a_point_get_resolves_by_position,

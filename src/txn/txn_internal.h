@@ -47,7 +47,8 @@
  *              while the transaction is registered
  * @param read_marks the sequence of the first tdb_txn_get_latest of each key, which caps the key's
  *                   base, kept and published as bases is
- * @param readset recorded reads for repeatable-read and stronger, NULL at lower levels
+ * @param readset recorded reads at the levels that validate them, repeatable read and
+ *                serializable, NULL at every other level
  * @param registry the live-transaction registry this txn joined, NULL if it did not join
  * @param registry_shard the registry shard this txn was added to, derived from its own address and
  * fixed for its life; -1 until it joins. stored rather than recomputed so a remove cannot disagree
@@ -126,6 +127,20 @@ void txn_leave_registry(tdb_txn_t *txn);
  *         its deadline
  */
 int txn_require_active(tdb_txn_t *txn);
+
+/**
+ * txn_validates_reads
+ * whether the level validates what it read at commit, which is repeatable read and serializable.
+ * snapshot isolation validates its writes from the snapshot and no read at all, so it has nothing
+ * to record a read for and keeps no read set
+ * @param txn the transaction
+ * @return non-zero when the level validates its reads
+ */
+static inline int txn_validates_reads(const tdb_txn_t *txn)
+{
+    return txn->isolation == TDB_ISOLATION_REPEATABLE_READ ||
+           txn->isolation == TDB_ISOLATION_SERIALIZABLE;
+}
 
 /**
  * txn_write_floor

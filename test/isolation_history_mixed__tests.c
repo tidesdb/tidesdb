@@ -10,6 +10,7 @@
 /* histories whose attempts each begin at a level of their own, over keys spread across two
  * families, and histories that flush and compact while they run, each attempt checked against what
  * its own level forbids */
+#define HIST_DB_NAME "test_isolation_history_mixed_db"
 #include "isolation_history.h"
 
 static int tests_passed = 0;

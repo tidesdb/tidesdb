@@ -236,15 +236,18 @@ read-modify-writes of one key both committed.
 
 Losing a claim is `TDB_ERR_CONFLICT`, raised before anything durable has been written.
 
-The subtlety is what each write is validated *against*. Not the transaction's snapshot, but **the
-version this transaction actually read for that key**, recorded when
-[`tidesdb_txn_get`](/reference/transaction#tidesdb_txn_get) was called. A blind write with no prior
-read falls back to the snapshot.
+The subtlety is what each write is validated *against*. It is **the transaction's snapshot**, and
+not a record of what it read: a key with a version newer than the snapshot refuses the write. A read
+at the snapshot returns the newest version at or below it, so that is the same question as whether
+the version read is still the newest, asked whether or not the key was read. A per-key write base,
+set by [`tidesdb_txn_get_latest`](/reference/transaction#tidesdb_txn_get_latest) or
+[`tidesdb_txn_set_write_base`](/reference/transaction#tidesdb_txn_set_write_base), moves the line
+forward for a caller that read above its snapshot.
 
-This is why the API distinguishes tracking and non-tracking reads. A read that feeds a write must
-be tracked, so the write is validated against what it was based on. A probe whose answer does not
-determine what is written should be untracked, because widening the footprint only creates
-conflicts that are not real.
+This is why the API distinguishes tracking and non-tracking reads. A tracked read is one the commit
+validates at repeatable read and serializable, so a read the outcome depends on must be tracked at
+those levels. A probe whose answer does not determine the outcome should be untracked, because
+widening the footprint only creates conflicts that are not real.
 
 ### An interval has no key to claim
 
@@ -593,7 +596,7 @@ for a ring's worth of commits refuses exactly what it refused when it was young.
 | Every drawn sequence is decided, committed or aborted, on every path | The watermark waits on each one; an undecided sequence would hold every later reader's ceiling down |
 | A commit returns only once the watermark has passed its sequence | The caller's next transaction must see what it just committed; publication is in order |
 | No sequence is drawn a ring's width above the watermark | The slot the watermark has yet to read must not be recycled underneath it |
-| A write is validated against the version actually read | Validating against the snapshot alone misses read-modify-write races |
+| A write is validated from the snapshot, or from its key's write base when one was set | A read at the snapshot returned the newest version at or below it, so anything newer is a change under a read-modify-write, and a base lets a caller that read above the snapshot be validated from the version it was handed |
 | A claim is compared by its key's bytes, never by its hash alone | Two keys in one chain are two claims; a hash collision refused a commit that had no conflict |
 | Claims are taken before the sequence is drawn | A commit sequenced below mine finished claiming before I drew, so my validation sees it; the other order lets two rivals miss each other |
 | A prepare at repeatable read or above holds what it read | Phase two lands it above everything that committed in doubt; a writer of a key it read committing inside that window would leave it a stale read at its final position, and the prepared side cannot yield |

@@ -55,7 +55,7 @@ int btree_cursor_goto_first(btree_cursor_t *cursor)
     }
 
     cursor->current_leaf_offset = cursor->tree->first_leaf_offset;
-    if (btree_node_read_cached(cursor->tree, cursor->current_leaf_offset, &cursor->current_node,
+    if (btree_leaf_read_cached(cursor->tree, cursor->current_leaf_offset, &cursor->current_node,
                                &cursor->current_pin) != 0)
     {
         /* the tree has a first leaf but it could not load -- a transient failure, not empty */
@@ -88,7 +88,7 @@ int btree_cursor_goto_last(btree_cursor_t *cursor)
     }
 
     cursor->current_leaf_offset = cursor->tree->last_leaf_offset;
-    if (btree_node_read_cached(cursor->tree, cursor->current_leaf_offset, &cursor->current_node,
+    if (btree_leaf_read_cached(cursor->tree, cursor->current_leaf_offset, &cursor->current_node,
                                &cursor->current_pin) != 0)
     {
         /* the tree has a last leaf but it could not load -- a transient failure, not empty */
@@ -129,7 +129,7 @@ int btree_cursor_next(btree_cursor_t *cursor)
         cursor->current_node = NULL;
 
         cursor->current_leaf_offset = next_leaf_offset;
-        if (btree_node_read_cached(cursor->tree, cursor->current_leaf_offset, &cursor->current_node,
+        if (btree_leaf_read_cached(cursor->tree, cursor->current_leaf_offset, &cursor->current_node,
                                    &cursor->current_pin) != 0)
         {
             /* the next leaf exists (next_offset >= 0) but it could not load -- a transient cache
@@ -181,7 +181,7 @@ int btree_cursor_prev(btree_cursor_t *cursor)
         cursor->current_node = NULL;
 
         cursor->current_leaf_offset = prev_leaf_offset;
-        if (btree_node_read_cached(cursor->tree, cursor->current_leaf_offset, &cursor->current_node,
+        if (btree_leaf_read_cached(cursor->tree, cursor->current_leaf_offset, &cursor->current_node,
                                    &cursor->current_pin) != 0)
         {
             /* prev leaf exists but could not be loaded -- a transient failure, not the begin */
@@ -261,7 +261,7 @@ int btree_cursor_seek(btree_cursor_t *cursor, const uint8_t *key, const size_t k
         {
             const int64_t next_off = node->next_offset;
             btree_node_done(node, pin);
-            if (btree_node_read_cached(cursor->tree, next_off, &node, &pin) != 0)
+            if (btree_leaf_read_cached(cursor->tree, next_off, &node, &pin) != 0)
             {
                 /* the following leaf exists but could not be loaded -- a transient failure */
                 cursor->read_error = 1;

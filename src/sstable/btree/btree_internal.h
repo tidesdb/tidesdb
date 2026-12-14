@@ -19,6 +19,22 @@
 
 #define BTREE_ARENA_ALIGNMENT 8
 
+/* the payload length a cached node is stored under. a node is a parsed structure and not a run of
+ * bytes, so it has none, while a blob sharing the cache is always stored under its size, and that
+ * difference is how a get tells which of the two it was handed */
+#define BTREE_NODE_CACHE_PAYLOAD_LEN 0
+
+/* how many internal nodes a descent passes through before it gives up. every level of a tree the
+ * builder wrote holds at least twice the nodes of the one above it, so no file it produced is
+ * deeper than the bits of an entry count, and a file whose children point back up the tree would
+ * otherwise be walked forever */
+#define BTREE_MAX_DEPTH 64
+
+/* what a cache lookup for a node found */
+#define BTREE_NODE_CACHE_HIT     1
+#define BTREE_NODE_CACHE_MISS    0
+#define BTREE_NODE_CACHE_FOREIGN (-1)
+
 /* initial entry capacity of a pending leaf during btree construction; the array doubles
  * on overflow so this only sets the smallest meaningful allocation */
 #define BTREE_PENDING_LEAF_INITIAL_CAP 64
@@ -270,6 +286,20 @@ static inline void btree_node_done(btree_node_t *node, cache_entry_t *pin)
     else if (node)
         btree_node_free(node);
 }
+
+/**
+ * btree_leaf_read_cached
+ * btree_node_read_cached for a caller that walks the leaf chain. the first and last leaf offsets
+ * come from the sstable's footer and each sibling link from the leaf before it, so a file can name
+ * an internal node in any of them, and an internal node has none of the arrays a leaf is read
+ * through
+ * @param tree btree instance
+ * @param offset leaf offset in the file
+ * @param node out -- the leaf on success
+ * @param pin out -- the cache pin on a cache hit, or NULL on a direct read
+ * @return 0 on success, -1 when the node could not be read or is not a leaf
+ */
+int btree_leaf_read_cached(btree_t *tree, int64_t offset, btree_node_t **node, cache_entry_t **pin);
 
 /* helpers shared across the btree translation units; not part of the public api */
 int btree_leaf_serialize(const btree_pending_leaf_t *leaf, const int64_t prev_offset,

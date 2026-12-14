@@ -55,9 +55,9 @@ tdb_txn_t *tdb_txn_begin(tidesdb_mvcc_t *clock, tidesdb_isolation_level_t isolat
     atomic_init(&txn->read_ceiling, UINT64_MAX);
     txn->read_holds = 0;
 
-    /* repeatable-read and stronger record their reads so commit can validate them; lower levels
-     * never conflict on reads, so they carry no read set */
-    if (isolation >= TDB_ISOLATION_REPEATABLE_READ)
+    /* the levels that validate their reads at commit record them. no other level's commit looks at
+     * a read, snapshot isolation included, so none of them carries a read set */
+    if (txn_validates_reads(txn))
     {
         txn->readset = tidesdb_readset_create();
         if (!txn->readset)
@@ -494,14 +494,10 @@ int tdb_txn_record_scan(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *lo, si
                         const uint8_t *hi, size_t hi_size)
 {
     if (!txn || !lo || lo_size == 0) return TDB_ERR_INVALID_ARGS;
-    /* only the levels that validate their reads keep a footprint; snapshot isolation keeps a read
-     * set for the version its writes are validated against and validates no read, so a scan of its
-     * is not recorded. a transaction no longer active commits nothing, so nothing is recorded for
-     * it
-     */
-    const int validates = txn->isolation == TDB_ISOLATION_REPEATABLE_READ ||
-                          txn->isolation == TDB_ISOLATION_SERIALIZABLE;
-    if (!validates || !txn->readset || txn->state != TDB_TXN_ACTIVE) return TDB_SUCCESS;
+    /* only the levels that validate their reads keep a footprint, so a scan at any other is not
+     * recorded. a transaction no longer active commits nothing, so nothing is recorded for it */
+    if (!txn_validates_reads(txn) || !txn->readset || txn->state != TDB_TXN_ACTIVE)
+        return TDB_SUCCESS;
     return tidesdb_readset_record_range(
         txn->readset, cf_index, lo, lo_size, hi, hi_size,
         atomic_load_explicit(&txn->snapshot_seq, memory_order_acquire));

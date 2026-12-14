@@ -9,6 +9,7 @@
 
 /* histories that scan ranges through iterators, delete ranges, commit in two phases, and cross a
  * restart with prepared transactions left in doubt, each checked against what its level forbids */
+#define HIST_DB_NAME "test_isolation_history_ops_db"
 #include "isolation_history.h"
 
 static int tests_passed = 0;

@@ -103,7 +103,10 @@ void sstable_merge_source(sstable_iter_t *it, merge_source_t *out)
     out->seek_for_prev = ss_seek_for_prev;
     out->get = ss_get;
     out->ctx = it;
-    out->covers = sstable_source_covers;
+    /* a table is immutable and its cursor borrows the set it carries, so a table with no interval
+     * has none for as long as this source lives. the merge asks every source that has the hook
+     * about every key it yields, and most tables carry nothing, so theirs is left unset */
+    out->covers = sstable_iter_intervals(it) ? sstable_source_covers : NULL;
 }
 
 /* ===== memtable source -- one column family's snapshot view of the shared skip_list ===== */

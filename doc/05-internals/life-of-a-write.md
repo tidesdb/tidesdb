@@ -127,16 +127,19 @@ stacked one on top of the other — each level runs the one that suits how it pr
   is a stale read. Every interval a scan of the transaction covered is probed the same way, in the
   store and among the commits in flight, for a key inside it — a phantom.
 - `TDB_ISOLATION_SNAPSHOT` and `TDB_ISOLATION_SERIALIZABLE` scan their **write keys** for a version
-  newer than the one this transaction read for that key — a writer that already committed and left
-  the claim set, which stage 3 could not have met.
+  newer than the transaction's snapshot — a writer that already committed and left the claim set,
+  which stage 3 could not have met.
 
-The version a write is validated against is not the transaction's snapshot but **the version this
-transaction actually read for that key**, recorded when
-[`tidesdb_txn_get`](/reference/transaction#tidesdb_txn_get) was called. A blind write with no prior
-read falls back to the snapshot. This is why a read-modify-write is checked correctly while a blind
-overwrite is not penalised for reading nothing, and it is why
-[`tidesdb_txn_get_notrack`](/reference/transaction#tidesdb_txn_get_notrack) exists: a probe that
-does not feed the write should not narrow the window the write is validated over.
+A write is validated **from the transaction's snapshot**, not from a record of what it read. A read
+at the snapshot returns the newest version at or below it, so asking whether anything newer exists
+is the same as asking whether the version read is still the newest, and a read-modify-write is
+checked whether the read was recorded or not. The one thing that moves the line for a key is a write
+base, which [`tidesdb_txn_get_latest`](/reference/transaction#tidesdb_txn_get_latest) and
+[`tidesdb_txn_set_write_base`](/reference/transaction#tidesdb_txn_set_write_base) set for a caller
+that read above its snapshot under a lock of its own. Recording a read is what the levels that
+validate reads pay for, which is why
+[`tidesdb_txn_get_notrack`](/reference/transaction#tidesdb_txn_get_notrack) exists: a probe the
+outcome does not depend on should not widen what the commit must validate.
 
 A [range delete](/reference/transaction#tidesdb_txn_delete_range) is scanned over its interval
 rather than as a key: *does any key in these bounds sit above my snapshot*, in the store and among

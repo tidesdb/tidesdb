@@ -30,6 +30,9 @@
 /* per-thread failure counts are tallied by negated error code, so the array spans the codes */
 #define BENCH_ERR_TALLY_LEN 24
 
+/* the most cpus a run can name for its workers, the same bound the driver puts on its threads */
+#define BENCH_MAX_WORKER_CPUS 256
+
 /* key selection distribution */
 typedef enum
 {
@@ -86,6 +89,10 @@ typedef enum
  * @param vlog_segment_mb value-log segment size in megabytes, 0 leaves the engine default
  * @param stall_trace_ms report the stack of any commit still running after this many
  * milliseconds, 0 disables the tracer
+ * @param worker_cpus the cpus the workers are pinned to, one each in turn. on cores the scheduler
+ * does not balance over, every thread of a process stays on the first one it was given, so a run
+ * there has to place its workers itself; the engine's own threads stay where the process started
+ * @param n_worker_cpus how many worker_cpus names, 0 leaves the workers unpinned
  * @param flush_threads the number of flush worker threads, 0 leaves the engine default
  * @param compaction_threads the number of compaction worker threads, 0 leaves the engine default
  * @param bloom whether column families enable a bloom filter
@@ -128,6 +135,8 @@ typedef struct
     int max_open_sstables;
     int vlog_segment_mb;
     int stall_trace_ms;
+    int worker_cpus[BENCH_MAX_WORKER_CPUS];
+    int n_worker_cpus;
     int flush_threads;
     int compaction_threads;
     int bloom;

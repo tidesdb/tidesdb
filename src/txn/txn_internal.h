@@ -79,9 +79,10 @@ struct tdb_txn
     size_t xid_size;
     tidesdb_writeset_t *writeset;
     /* per-key 8-byte sequences, NULL until first used: the write base of each key, and the first
-     * tdb_txn_get_latest of each key, which caps its base */
-    tidesdb_writeset_t *bases;
-    tidesdb_writeset_t *read_marks;
+     * tdb_txn_get_latest of each key, which caps its base. atomic because the stats sweep reads
+     * them from another thread while the transaction is registered */
+    _Atomic(tidesdb_writeset_t *) bases;
+    _Atomic(tidesdb_writeset_t *) read_marks;
     tidesdb_readset_t *readset;
     tidesdb_txn_registry_t *registry;
     int registry_shard;

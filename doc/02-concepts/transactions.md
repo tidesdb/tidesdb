@@ -114,13 +114,14 @@ your write is rejected because the value you based it on is stale.
 
 The consequence is that **reads have costs beyond their own latency**. A read you record widens
 what your commit must validate, so reading keys you do not base writes on produces conflicts
-that are not real. Three read entry points exist for this reason:
+that are not real. Four read entry points exist for this reason:
 
 | Call | Records the read | Use for |
 | --- | --- | --- |
 | `tidesdb_txn_get` | Yes | A value that determines what you write |
 | `tidesdb_txn_get_notrack` | No | A probe whose answer does not feed a write |
 | `tidesdb_txn_contains` | No | Existence only; allocates nothing |
+| `tidesdb_txn_get_latest` | Yes | The newest committed value, read under your own lock; see `tidesdb_txn_set_write_base` |
 
 A uniqueness check before an insert is the canonical `notrack` case: you care that the key is
 absent, and a concurrent insert of a *different* key is irrelevant to you.

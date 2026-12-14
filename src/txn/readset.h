@@ -11,11 +11,11 @@
 
 #include "../compat.h"
 
-/* a transaction's read footprint -- the cf-namespaced keys it has read, each with the highest
+/* a transaction's read footprint -- the cf-namespaced keys it has read, each with the lowest
  * sequence it observed, and the intervals its scans covered, each with the snapshot it scanned at.
  * repeatable-read and serializable record their reads here so commit can validate that none changed
  * under them, against the store and against the commits in flight, and a prepare at those levels
- * claims the keys. a repeated read of the same key keeps the higher observed sequence rather than
+ * claims the keys. a repeated read of the same key keeps the lower observed sequence rather than
  * appending, so the keys stay bounded by distinct keys; a scan appends its interval once, when the
  * iterator that made it is freed. */
 
@@ -27,7 +27,7 @@ typedef struct tidesdb_readset tidesdb_readset_t;
  * @param cf_index the column family's prefix index
  * @param key the key bytes
  * @param key_size length of key
- * @param seq the highest sequence observed for this key
+ * @param seq the lowest sequence observed for this key
  */
 typedef struct
 {
@@ -73,7 +73,7 @@ void tidesdb_readset_free(tidesdb_readset_t *rs);
 
 /**
  * tidesdb_readset_record
- * record a read of a cf-namespaced key at the observed sequence, keeping the higher sequence if the
+ * record a read of a cf-namespaced key at the observed sequence, keeping the lower sequence if the
  * key was already read, under the write lock
  * @param rs the read set
  * @param cf_index the column family's prefix index

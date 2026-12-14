@@ -1167,6 +1167,94 @@ void test_txn_write_base_is_held_to_the_first_latest_read(void)
     txnapi_done(db);
 }
 
+typedef struct
+{
+    tidesdb_t *db;
+    _Atomic(int) stop;
+} txnapi_stats_ctx_t;
+
+static void *txnapi_stats_thread(void *arg)
+{
+    txnapi_stats_ctx_t *ctx = arg;
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire))
+    {
+        tidesdb_db_stats_t st;
+        (void)tidesdb_get_db_stats(ctx->db, &st);
+    }
+    return NULL;
+}
+
+/* the stats sweep reads a registered transaction's bases and read marks while it creates them */
+void test_txn_write_base_with_concurrent_stats(void)
+{
+    tidesdb_column_family_t *cf = NULL;
+    tidesdb_t *db = txnapi_fresh_snapshot(&cf);
+    txnapi_stats_ctx_t ctx = {.db = db};
+    atomic_init(&ctx.stop, 0);
+    pthread_t th;
+    ASSERT_EQ(pthread_create(&th, NULL, txnapi_stats_thread, &ctx), 0);
+
+    for (int round = 0; round < 50; round++)
+    {
+        tidesdb_txn_t *txn = txnapi_begin_snapshot(db);
+        for (int i = 0; i < 8; i++)
+        {
+            char key[16];
+            snprintf(key, sizeof(key), "k%d", i);
+            uint8_t *value = NULL;
+            size_t value_size = 0;
+            uint64_t seq = 0;
+            ASSERT_EQ(tidesdb_txn_get_latest(txn, cf, (const uint8_t *)key, strlen(key), &value,
+                                             &value_size, &seq),
+                      TDB_ERR_NOT_FOUND);
+            txnapi_txn_put(txn, cf, key, "v");
+            ASSERT_EQ(tidesdb_txn_set_write_base(txn, cf, (const uint8_t *)key, strlen(key), seq),
+                      TDB_SUCCESS);
+        }
+        ASSERT_EQ(tidesdb_txn_rollback(txn), TDB_SUCCESS);
+        tidesdb_txn_free(txn);
+    }
+
+    atomic_store_explicit(&ctx.stop, 1, memory_order_release);
+    ASSERT_EQ(pthread_join(th, NULL), 0);
+    txnapi_done(db);
+}
+
+void test_txn_get_latest_and_get_both_validate_at_serializable(void)
+{
+    tidesdb_column_family_t *cf = NULL;
+    tidesdb_t *db = txnapi_fresh_snapshot(&cf);
+
+    for (int latest_first = 0; latest_first <= 1; latest_first++)
+    {
+        txnapi_put(db, cf, "row", "old");
+        tidesdb_txn_t *txn = NULL;
+        ASSERT_EQ(tidesdb_txn_begin_with_isolation(db, TDB_ISOLATION_SERIALIZABLE, &txn),
+                  TDB_SUCCESS);
+        uint8_t *value = NULL;
+        size_t value_size = 0;
+        if (!latest_first)
+        {
+            ASSERT_EQ(tidesdb_txn_get(txn, cf, (const uint8_t *)"row", 3, &value, &value_size),
+                      TDB_SUCCESS);
+            free(value);
+        }
+        txnapi_put(db, cf, "row", "new");
+        (void)txnapi_latest(txn, cf, "row", "new");
+        if (latest_first)
+        {
+            ASSERT_EQ(tidesdb_txn_get(txn, cf, (const uint8_t *)"row", 3, &value, &value_size),
+                      TDB_SUCCESS);
+            ASSERT_TRUE(value_size == 3 && memcmp(value, "old", 3) == 0);
+            free(value);
+        }
+        txnapi_txn_put(txn, cf, "other", "x");
+        ASSERT_EQ(tidesdb_txn_commit(txn), TDB_ERR_CONFLICT);
+        tidesdb_txn_free(txn);
+    }
+    txnapi_done(db);
+}
+
 int main(int argc, char **argv)
 {
     INIT_TEST_FILTER(argc, argv);
@@ -1194,6 +1282,8 @@ int main(int argc, char **argv)
     RUN_TEST(test_txn_write_base_is_dropped_with_the_write_a_savepoint_discards, tests_passed);
     RUN_TEST(test_txn_get_latest_on_deleted_key_own_write_and_below_snapshot, tests_passed);
     RUN_TEST(test_txn_write_base_is_held_to_the_first_latest_read, tests_passed);
+    RUN_TEST(test_txn_write_base_with_concurrent_stats, tests_passed);
+    RUN_TEST(test_txn_get_latest_and_get_both_validate_at_serializable, tests_passed);
     PRINT_TEST_RESULTS(tests_passed, tests_failed);
     return tests_failed > 0 ? 1 : 0;
 }

@@ -691,6 +691,9 @@ static int ce_merge_subdivided(const compaction_ctx_t *cx, const compaction_job_
         tasks[i].inputs = inputs;
         tasks[i].n_inputs = n_inputs;
         tasks[i].sink.cx = cx;
+        /* every worker writes outputs of its own, and an interval reaches a table only through the
+         * sink that opened it. each output clones the set, so the workers share it read-only */
+        tasks[i].sink.carried = sink->carried;
         tasks[i].rc = TDB_SUCCESS;
         ce_range_bounds(&tasks[i], job, lo, hi);
         lo = hi;

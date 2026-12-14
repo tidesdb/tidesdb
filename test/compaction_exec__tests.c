@@ -428,6 +428,75 @@ void test_compaction_subdivided_merge_matches_one_thread(void)
     }
 }
 
+/* an interval the merge has not finished has to reach its outputs whoever writes them. the workers
+ * of a subdivided merge each build their own outputs, and a merge that wrote any output never
+ * writes the table that carries intervals alone, so an interval the workers were not handed is
+ * retired with the inputs and the key a sibling holds under it comes back */
+void test_compaction_subdivided_merge_carries_intervals(void)
+{
+    static const uint8_t b10[] = "k10", b20[] = "k20", b30[] = "k30";
+    const uint8_t *boundaries[3] = {b10, b20, b30};
+    const size_t boundary_sizes[3] = {3, 3, 3};
+    enum
+    {
+        COVERED_SEQ = 1,
+        INTERVAL_SEQ = 2,
+        FIRST_KEY_SEQ = 3
+    };
+
+    for (int subdivide = 0; subdivide <= 1; subdivide++)
+    {
+        ce_db_t db;
+        ce_db_open(&db);
+
+        /* covered by the interval, in a table the merge does not read, so the interval is not one
+         * the merge may leave behind as finished */
+        const ce_entry_t covered[] = {{"k15", "old", COVERED_SEQ, 0}};
+        (void)ce_flush(&db, covered, 1, 1);
+
+        ASSERT_EQ(tidesdb_l0_apply_range_tombstone(db.l0, 0, b10, 3, NULL, 0, INTERVAL_SEQ),
+                  TDB_SUCCESS);
+        ce_entry_t k[40];
+        char keys[40][8], vals[40][16];
+        for (int i = 0; i < 40; i++)
+        {
+            snprintf(keys[i], sizeof(keys[i]), "k%02d", i);
+            snprintf(vals[i], sizeof(vals[i]), "value-%02d", i);
+            k[i] = (ce_entry_t){keys[i], vals[i], (uint64_t)(i + FIRST_KEY_SEQ), 0};
+        }
+        const uint64_t id1 = ce_flush(&db, k, 40, 2);
+
+        const uint64_t inputs[1] = {id1};
+        compaction_job_t job = {0};
+        job.input_ids = inputs;
+        job.n_inputs = 1;
+        job.target_level = 2;
+        job.is_largest_level = 1;
+        job.split = COMPACTION_SPLIT_BOUNDARIES;
+        job.boundaries = boundaries;
+        job.boundary_sizes = boundary_sizes;
+        job.n_boundaries = 3;
+        job.may_subdivide = subdivide;
+        const compaction_ctx_t cx = {.cf = db.cf,
+                                     .manifest = db.manifest,
+                                     .manifest_path = db.manifest_path,
+                                     .next_sstable_id = &db.next_id,
+                                     .gc_floor = UINT64_MAX,
+                                     .sync_mode = BLOCK_MANAGER_SYNC_NONE,
+                                     .value_threshold = db.value_threshold,
+                                     .max_subdivisions = 4};
+        ASSERT_EQ(compaction_exec(&cx, &job), TDB_SUCCESS);
+        ASSERT_EQ(level_set_count(db.cf->levels, 2), 4);
+
+        uint64_t seq = 0;
+        ASSERT_EQ(cf_range_tombstone_covering(db.cf, (const uint8_t *)"k15", 3, UINT64_MAX, &seq),
+                  1);
+        ASSERT_EQ((int)seq, INTERVAL_SEQ);
+
+        ce_db_close(&db);
+    }
+}
+
 /* a cap and a boundary split apply together: each partition's output is capped, and every output
  * still overlaps at most one file above because a capped output is a subset of its partition */
 void test_compaction_split_size_within_boundaries(void)
@@ -1002,6 +1071,7 @@ int main(int argc, char **argv)
     RUN_TEST_HANDLE_BALANCED(test_compaction_stale_job, tests_passed);
     RUN_TEST_HANDLE_BALANCED(test_compaction_split_boundaries, tests_passed);
     RUN_TEST_HANDLE_BALANCED(test_compaction_subdivided_merge_matches_one_thread, tests_passed);
+    RUN_TEST_HANDLE_BALANCED(test_compaction_subdivided_merge_carries_intervals, tests_passed);
     RUN_TEST_HANDLE_BALANCED(test_compaction_split_size, tests_passed);
     RUN_TEST_HANDLE_BALANCED(test_compaction_split_size_within_boundaries, tests_passed);
     RUN_TEST_HANDLE_BALANCED(test_compaction_split_size_excludes_spilled_values, tests_passed);

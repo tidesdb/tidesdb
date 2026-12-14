@@ -90,14 +90,8 @@ tidesdb_writeset_t *tidesdb_writeset_create(void)
 {
     tidesdb_writeset_t *ws = calloc(1, sizeof(*ws));
     if (!ws) return NULL;
-    if (skip_list_new(&ws->keys, TDB_WRITESET_SKIP_MAX_LEVEL, TDB_WRITESET_SKIP_PROBABILITY) != 0)
-    {
-        free(ws);
-        return NULL;
-    }
     if (pthread_rwlock_init(&ws->lock, NULL) != 0)
     {
-        skip_list_free(ws->keys);
         free(ws);
         return NULL;
     }
@@ -109,7 +103,7 @@ void tidesdb_writeset_free(tidesdb_writeset_t *ws)
     if (!ws) return;
     for (int i = 0; i < ws->count; i++) free(ws->ops[i].buf);
     free(ws->ops);
-    skip_list_free(ws->keys);
+    if (ws->keys) skip_list_free(ws->keys);
     free(ws->ranges);
     pthread_rwlock_destroy(&ws->lock);
     free(ws);
@@ -134,6 +128,16 @@ static uint8_t *writeset_prefixed(const uint32_t cf_index, const uint8_t *key,
  * the key list */
 static int writeset_note(tidesdb_writeset_t *ws, const int i)
 {
+    /* the key list is made by the first op of either kind, so a set that holds an op holds a list.
+     * a transaction that only reads notes none, and a list made with the set would cost every one
+     * of them an allocation it never looks at */
+    if (!ws->keys &&
+        skip_list_new(&ws->keys, TDB_WRITESET_SKIP_MAX_LEVEL, TDB_WRITESET_SKIP_PROBABILITY) != 0)
+    {
+        ws->keys = NULL;
+        return TDB_ERR_MEMORY;
+    }
+
     const writeset_op *op = &ws->ops[i];
     if (op->flags & TDB_WAL_ENTRY_RANGE_DELETE)
     {
@@ -267,7 +271,7 @@ skip_list_t *tidesdb_writeset_keys(const tidesdb_writeset_t *ws)
 int tidesdb_writeset_newest(const tidesdb_writeset_t *ws, uint32_t cf_index, const uint8_t *key,
                             size_t key_size)
 {
-    if (!ws || !key || key_size == 0) return -1;
+    if (!ws || !ws->keys || !key || key_size == 0) return -1;
     uint8_t stack[TDB_WRITESET_KEY_STACK_BUF];
     size_t pkey_size = 0;
     uint8_t *pkey = writeset_prefixed(cf_index, key, key_size, stack, sizeof(stack), &pkey_size);
@@ -302,7 +306,7 @@ int tidesdb_writeset_covering(const tidesdb_writeset_t *ws, uint32_t cf_index, c
 
 int tidesdb_writeset_touches(const tidesdb_writeset_t *ws, uint32_t cf_index)
 {
-    if (!ws) return 0;
+    if (!ws || !ws->keys) return 0;
     for (int r = 0; r < ws->n_ranges; r++)
         if (ws->ops[ws->ranges[r]].cf_index == cf_index) return 1;
 
@@ -370,16 +374,19 @@ int tidesdb_writeset_truncate(tidesdb_writeset_t *ws, int count)
          * list that could not be rebuilt whole is not left short of an op -- it is emptied and the
          * failure reported, for the caller to end the transaction rather than read past its own
          * writes */
-        const int64_t before = (int64_t)skip_list_get_memory_bytes(ws->keys);
-        (void)skip_list_clear(ws->keys);
-        atomic_fetch_add_explicit(&ws->mem_bytes,
-                                  (int64_t)skip_list_get_memory_bytes(ws->keys) - before,
-                                  memory_order_relaxed);
+        if (ws->keys)
+        {
+            const int64_t before = (int64_t)skip_list_get_memory_bytes(ws->keys);
+            (void)skip_list_clear(ws->keys);
+            atomic_fetch_add_explicit(&ws->mem_bytes,
+                                      (int64_t)skip_list_get_memory_bytes(ws->keys) - before,
+                                      memory_order_relaxed);
+        }
         ws->n_ranges = 0;
         for (int i = 0; i < ws->count && rc == TDB_SUCCESS; i++) rc = writeset_note(ws, i);
         if (rc != TDB_SUCCESS)
         {
-            (void)skip_list_clear(ws->keys);
+            if (ws->keys) (void)skip_list_clear(ws->keys);
             ws->n_ranges = 0;
         }
     }

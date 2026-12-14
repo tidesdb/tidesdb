@@ -124,7 +124,7 @@ int tidesdb_writeset_lookup(const tidesdb_writeset_t *ws, uint32_t cf_index, con
  * per write of it, newest first, whose value is the position of that write. borrowed, valid until
  * the set is freed; the positions it holds are read back through tidesdb_writeset_op_at
  * @param ws the write set
- * @return the key list, or NULL if ws is NULL
+ * @return the key list, or NULL if ws is NULL or holds no op yet, since the first op makes it
  */
 skip_list_t *tidesdb_writeset_keys(const tidesdb_writeset_t *ws);
 

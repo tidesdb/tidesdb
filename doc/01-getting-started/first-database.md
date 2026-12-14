@@ -111,7 +111,7 @@ for (int attempt = 0; attempt < MAX_RETRIES; attempt++)
     int rc = tidesdb_txn_commit(txn);
     tidesdb_txn_free(txn);
 
-    if (rc != TDB_ERR_CONFLICT) break;   /* success, or a real failure */
+    if (rc != TDB_ERR_CONFLICT && rc != TDB_ERR_LOCKED) break;   /* success, or a real failure */
 }
 ```
 

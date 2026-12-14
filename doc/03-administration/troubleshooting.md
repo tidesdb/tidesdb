@@ -150,10 +150,13 @@ cannot open its key log even after the reaper has had its chances. Raise the pro
 the number of sstables by compacting.
 
 From the maintenance calls it means something else entirely, and is ordinary: another exclusive
-operation holds that family. Compact, reconfigure and backup return at once rather than parking you
-behind a compaction that may run for minutes. Rename and clone wait first — a bounded quiesce window
-of about a minute — and report locked only if the family was held for all of it, so a caller of
-those should expect a wait before the answer rather than an immediate one.
+operation holds that family. Compact and reconfigure return at once rather than parking you
+behind a compaction that may run for minutes. Rename, clone and backup wait first — a bounded
+quiesce window of about a minute — and report locked only if a family was held for all of it, so a
+caller of those should expect a wait before the answer rather than an immediate one.
+
+From a commit it means a backup held new commits at its cut for longer than a minute. The
+transaction is aborted as it is by a conflict, and is run again from the start.
 
 :::caution[Never treat it as "not found"]
 Code that folds `TDB_ERR_LOCKED` into an absence returns silently wrong answers under load. It

@@ -944,7 +944,7 @@ for (int attempt = 0; attempt < MAX_RETRIES; attempt++)
     int rc = tidesdb_txn_commit(txn);
     tidesdb_txn_free(txn);
 
-    if (rc != TDB_ERR_CONFLICT) break;   /* done, or a real failure */
+    if (rc != TDB_ERR_CONFLICT && rc != TDB_ERR_LOCKED) break;   /* done, or a real failure */
 }
 ```
 
@@ -1179,7 +1179,10 @@ A transient I/O failure leaves it prepared for retry, as with
 
 ### Errors
 
-Same as [`tidesdb_txn_commit_prepared`](#tidesdb_txn_commit_prepared).
+| Code | Cause |
+| --- | --- |
+| `TDB_ERR_INVALID_ARGS` | `txn` is `NULL` or not prepared |
+| `TDB_ERR_IO` / `TDB_ERR_MEMORY` | The decision could not be logged; the transaction stays prepared and the call may be retried |
 
 ## tidesdb_recover_prepared
 

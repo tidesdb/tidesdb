@@ -313,8 +313,9 @@ const tidesdb_wal_entry_t *tdb_txn_prepared_entries(const tdb_txn_t *txn, int *o
  *                empty for a level that needs no data-based conflict check)
  * @param num_sources number of sources
  * @return TDB_SUCCESS, TDB_ERR_CONFLICT on a read-write or write-write conflict,
- * TDB_ERR_INVALID_ARGS / TDB_ERR_TXN_EXPIRED for an unusable txn, TDB_ERR_MEMORY, or TDB_ERR_IO
- * when the durable append failed or the apply did
+ * TDB_ERR_INVALID_ARGS / TDB_ERR_TXN_EXPIRED for an unusable txn, TDB_ERR_LOCKED when a backup held
+ * the sequence draw past its wait bound, TDB_ERR_MEMORY, or TDB_ERR_IO when the durable append
+ * failed or the apply did
  */
 int tdb_txn_commit(tdb_txn_t *txn, const tdb_txn_backend_t *backend,
                    const tidesdb_source_t *sources, int num_sources);
@@ -334,6 +335,7 @@ int tdb_txn_commit(tdb_txn_t *txn, const tdb_txn_backend_t *backend,
  * @param xid the transaction id to record, copied
  * @param xid_size length of xid (must be > 0)
  * @return TDB_SUCCESS, TDB_ERR_CONFLICT, TDB_ERR_INVALID_ARGS / TDB_ERR_TXN_EXPIRED,
+ *         TDB_ERR_LOCKED when a backup held the sequence draw past its wait bound,
  *         TDB_ERR_MEMORY, or TDB_ERR_IO when the durable append failed
  */
 int tdb_txn_prepare(tdb_txn_t *txn, const tdb_txn_backend_t *backend,
@@ -347,8 +349,9 @@ int tdb_txn_prepare(tdb_txn_t *txn, const tdb_txn_backend_t *backend,
  * a transient io failure the transaction stays PREPARED so the coordinator can retry
  * @param txn the prepared transaction
  * @param backend the injected commit backend
- * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS if not prepared, or TDB_ERR_MEMORY or TDB_ERR_IO,
- * either of which leaves the transaction prepared so the coordinator can retry the same decision
+ * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS if not prepared, or TDB_ERR_MEMORY, TDB_ERR_IO, or
+ * TDB_ERR_LOCKED when a backup held the sequence draw past its wait bound, each of which leaves
+ * the transaction prepared so the coordinator can retry the same decision
  */
 int tdb_txn_commit_prepared(tdb_txn_t *txn, const tdb_txn_backend_t *backend);
 

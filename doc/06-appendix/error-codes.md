@@ -58,7 +58,7 @@ the commit is meaningless, since the reads it was validated against are stale.
 ### `TDB_ERR_LOCKED`
 
 Contention the engine could not absorb on your behalf. Where you meet it depends on what you
-asked for, and the two cases are not equally common.
+asked for, and the three cases are not equally common.
 
 **From a maintenance call** — `tidesdb_compact`, `tidesdb_compact_range`,
 `tidesdb_cf_update_runtime_config`, `tidesdb_rename_column_family`,
@@ -66,13 +66,19 @@ asked for, and the two cases are not equally common.
 holds that family. `tidesdb_flush_memtable`, and `tidesdb_checkpoint` through it, report it for a
 related but distinct reason: the immutable queue had not drained when their bounded wait expired,
 which says flush is behind rather than that anything holds a family.
-This is the ordinary case. `tidesdb_compact`, `tidesdb_compact_range`,
-`tidesdb_cf_update_runtime_config` and `tidesdb_backup` report it **immediately** rather than park
-you behind a compaction that could run for minutes. `tidesdb_rename_column_family` and
-`tidesdb_clone_column_family` differ: they wait out a bounded quiesce window — a minute — and report
-locked only if the family was still held at the end of it, because both have to reach a moment when
-nothing else is working on the family. Either way, retry later, or don't; the work you asked for is
-in many cases already happening.
+This is the ordinary case. `tidesdb_compact`, `tidesdb_compact_range` and
+`tidesdb_cf_update_runtime_config` report it **immediately** rather than park you behind a
+compaction that could run for minutes. `tidesdb_rename_column_family`,
+`tidesdb_clone_column_family` and `tidesdb_backup` differ: they wait out a bounded quiesce window
+— a minute — and report locked only if a family was still held at the end of it, because each has
+to reach a moment when nothing else is working on the family. Either way, retry later, or don't;
+the work you asked for is in many cases already happening.
+
+**From a commit** — `tidesdb_txn_commit`, `tidesdb_txn_prepare` and
+`tidesdb_txn_commit_prepared` — it means a backup held new commits at its cut for longer than the
+wait bound, a minute. A commit or a prepare that reports it has aborted the transaction, exactly
+as a conflict does, so **retry the whole transaction**. `tidesdb_txn_commit_prepared` leaves the
+transaction prepared, and the same call is made again.
 
 **From a read or a scan** it is rare. Transient pressure — a memtable rotating out from under a
 reader, a momentarily exhausted descriptor budget — is waited out inside the engine, because a
@@ -90,7 +96,7 @@ Retry with a short backoff.
 | Code | Typically from |
 | --- | --- |
 | `TDB_ERR_CONFLICT` | `tidesdb_txn_commit`, `tidesdb_txn_prepare`, at any level above `TDB_ISOLATION_READ_COMMITTED`, and at read committed only against an undecided prepare's reads or a full interval table |
-| `TDB_ERR_LOCKED` | `tidesdb_compact`, `tidesdb_compact_range`, `tidesdb_cf_update_runtime_config`, `tidesdb_rename_column_family`, `tidesdb_clone_column_family`, `tidesdb_backup`; `tidesdb_flush_memtable` and `tidesdb_checkpoint` when the immutable queue does not drain in time; `tidesdb_range_stats` when the layout moves mid-scan; rarely, reads, iterator steps and `tidesdb_iter_new` under pressure the engine could not absorb |
+| `TDB_ERR_LOCKED` | `tidesdb_compact`, `tidesdb_compact_range`, `tidesdb_cf_update_runtime_config`, `tidesdb_rename_column_family`, `tidesdb_clone_column_family`, `tidesdb_backup`; `tidesdb_flush_memtable` and `tidesdb_checkpoint` when the immutable queue does not drain in time; `tidesdb_txn_commit`, `tidesdb_txn_prepare` and `tidesdb_txn_commit_prepared` held behind a backup's cut past the wait bound; `tidesdb_range_stats` when the layout moves mid-scan; rarely, reads, iterator steps and `tidesdb_iter_new` under pressure the engine could not absorb |
 | `TDB_ERR_NOT_FOUND` | `tidesdb_txn_get`, `tidesdb_txn_contains`, family and savepoint lookups |
 | `TDB_ERR_EXISTS` | `tidesdb_create_column_family`, `tidesdb_clone_column_family` |
 | `TDB_ERR_TXN_EXPIRED` | The first operation on a transaction whose timeout has passed. Only when a timeout was set, by `txn_timeout_seconds` or `tidesdb_txn_set_timeout`; it is reported once and the transaction is then aborted |

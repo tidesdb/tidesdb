@@ -347,8 +347,8 @@ int engine_txn_get_ttl(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *key, size_t 
  * commit a transaction through the db-level commit backend and source stack
  * @param txn the transaction
  * @return TDB_SUCCESS, TDB_ERR_CONFLICT when a conflicting write committed first,
- * TDB_ERR_INVALID_ARGS on a NULL or already-resolved txn, TDB_ERR_TXN_EXPIRED, TDB_ERR_MEMORY, or
- * TDB_ERR_IO
+ * TDB_ERR_INVALID_ARGS on a NULL or already-resolved txn, TDB_ERR_TXN_EXPIRED, TDB_ERR_LOCKED when
+ * a backup held commits past its wait bound, TDB_ERR_MEMORY, or TDB_ERR_IO
  */
 int engine_txn_commit(tidesdb_txn_t *txn);
 
@@ -360,7 +360,8 @@ int engine_txn_commit(tidesdb_txn_t *txn);
  * @param xid the transaction id to record durably
  * @param xid_size length of xid, must be greater than zero
  * @return TDB_SUCCESS, TDB_ERR_CONFLICT when a conflicting write committed first,
- *         TDB_ERR_INVALID_ARGS, TDB_ERR_TXN_EXPIRED, TDB_ERR_MEMORY, or TDB_ERR_IO
+ *         TDB_ERR_INVALID_ARGS, TDB_ERR_TXN_EXPIRED, TDB_ERR_LOCKED when a backup held commits
+ *         past its wait bound, TDB_ERR_MEMORY, or TDB_ERR_IO
  */
 int engine_txn_prepare(tidesdb_txn_t *txn, const uint8_t *xid, size_t xid_size);
 
@@ -369,8 +370,9 @@ int engine_txn_prepare(tidesdb_txn_t *txn, const uint8_t *xid, size_t xid_size);
  * two-phase-commit phase two commit -- apply the prepared batch, then account its bytes, fire
  * commit hooks, and rotate the memtable if it filled, mirroring a single-phase commit
  * @param txn a prepared transaction
- * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS if not prepared, or TDB_ERR_MEMORY or TDB_ERR_IO,
- * either of which leaves the transaction prepared for the coordinator to retry
+ * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS if not prepared, or TDB_ERR_MEMORY, TDB_ERR_IO, or
+ * TDB_ERR_LOCKED when a backup held commits past its wait bound, each of which leaves the
+ * transaction prepared for the coordinator to retry
  */
 int engine_txn_commit_prepared(tidesdb_txn_t *txn);
 

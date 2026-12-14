@@ -173,7 +173,8 @@ void txn_release_claims(tdb_txn_t *txn);
  * @param out_entries receives the built entries for the caller to apply and free
  * @param out_count receives the number of entries
  * @param out_seq receives the drawn commit sequence
- * @return TDB_SUCCESS, TDB_ERR_CONFLICT, TDB_ERR_MEMORY, or TDB_ERR_IO
+ * @return TDB_SUCCESS, TDB_ERR_CONFLICT, TDB_ERR_LOCKED when a backup held the draw past its wait
+ *         bound, TDB_ERR_MEMORY, or TDB_ERR_IO
  */
 int txn_write_phase(tdb_txn_t *txn, const tdb_txn_backend_t *backend,
                     const tidesdb_source_t *sources, int num_sources, uint8_t kind,

@@ -140,7 +140,9 @@ typedef enum
  * the call needed, nothing was written, and the remedy is always to try again. it is not confined
  * to the operations that take a family exclusively: a read has to open sstables and walk sources a
  * compaction may be moving, so any get, existence check or iterator step can report it too. treat
- * it as retry, never as absence and never as an error to surface */
+ * it as retry, never as absence and never as an error to surface. a commit or a prepare that
+ * reports it, held behind a backup past the wait bound, has ended its transaction, so there what
+ * is tried again is the whole transaction */
 #define TDB_ERR_LOCKED      -12
 #define TDB_ERR_READONLY    -13
 #define TDB_ERR_TXN_EXPIRED -14
@@ -1150,7 +1152,8 @@ int tidesdb_txn_single_delete(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, c
  * @param txn transaction
  * @return TDB_SUCCESS, TDB_ERR_CONFLICT when another transaction committed a conflicting write
  * first, TDB_ERR_INVALID_ARGS on a NULL or already-finished txn, TDB_ERR_TXN_EXPIRED once a
- * timeout has passed, TDB_ERR_LOCKED if backup admission times out, or TDB_ERR_MEMORY or TDB_ERR_IO
+ * timeout has passed, TDB_ERR_LOCKED if a backup held commits past its wait bound, which aborts
+ * the transaction as a conflict does, or TDB_ERR_MEMORY or TDB_ERR_IO
  */
 int tidesdb_txn_commit(tidesdb_txn_t *txn);
 
@@ -1222,7 +1225,8 @@ void tidesdb_txn_request_abort(tidesdb_txn_t *txn);
  * @param xid the transaction id to record durably
  * @param xid_size length of xid in bytes, must be greater than zero
  * @return TDB_SUCCESS, TDB_ERR_CONFLICT, TDB_ERR_INVALID_ARGS, TDB_ERR_TXN_EXPIRED,
- *         TDB_ERR_LOCKED if backup admission times out, TDB_ERR_MEMORY or TDB_ERR_IO
+ *         TDB_ERR_LOCKED if a backup held commits past its wait bound, which aborts the
+ *         transaction as a conflict does, TDB_ERR_MEMORY or TDB_ERR_IO
  */
 int tidesdb_txn_prepare(tidesdb_txn_t *txn, const uint8_t *xid, size_t xid_size);
 

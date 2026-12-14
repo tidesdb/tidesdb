@@ -69,7 +69,8 @@ tidesdb_source_result_t tidesdb_source_stack_get(const tidesdb_source_t *sources
 
         /* a hit wins immediately -- newest-first ordering makes it the newest visible version. a
          * busy source short-circuits rather than falling through to an older source and risking a
-         * stale read, since the busy source might hold a newer version the reader must see */
+         * stale read, since the busy source might hold a newer version the reader must see, and a
+         * source that failed outright ends the read with its error for the same reason */
         if (r != TDB_SOURCE_NOT_FOUND) return r;
     }
     return TDB_SOURCE_NOT_FOUND;

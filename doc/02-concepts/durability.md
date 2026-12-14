@@ -136,8 +136,10 @@ prefix recovery restores can stop short of what commit already returned success 
 
 `tidesdb_backup` writes a consistent, directly-openable copy into a directory you name, taken
 at a single manifest snapshot with compaction held off, so it can never reference a file a
-merge deleted mid-copy. The database stays writable throughout; writes during the backup are
-not included.
+merge deleted mid-copy. New commits wait while the backup takes its cut — the commits already
+under way finish, their data is flushed and synced, and the file lengths are captured — and run
+again for the whole of the copy, which is the long part. Writes committed after the cut are not
+included.
 
 The result is a database directory, not an archive. Point `tidesdb_open` at it.
 

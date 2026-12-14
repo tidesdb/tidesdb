@@ -56,7 +56,6 @@ static void btree_pending_leaf_free(btree_pending_leaf_t *leaf)
     free(leaf->keys);
     free(leaf->values);
     free(leaf->first_key);
-    free(leaf->last_key);
     free(leaf);
 }
 
@@ -132,10 +131,9 @@ static int btree_pending_leaf_add(btree_pending_leaf_t *leaf, const uint8_t *key
     leaf->entries[idx].ttl = ttl;
     leaf->entries[idx].flags = flags;
 
-    /* first_key/last_key must succeed in that an empty first_key corrupts the internal-node
-     * separator and a stale last_key breaks the same-key-run flush guard in btree_builder_add. on
+    /* first_key must succeed in that an empty first_key corrupts the internal-node separator. on
      * failure undo this entry (num_entries is not yet incremented, so free its key/value here) and
-     * fail the add. */
+     * fail the add. the leaf's last key needs no copy of its own, being the key just stored */
     if (leaf->num_entries == 0)
     {
         leaf->first_key = malloc(key_size);
@@ -150,20 +148,6 @@ static int btree_pending_leaf_add(btree_pending_leaf_t *leaf, const uint8_t *key
         memcpy(leaf->first_key, key, key_size);
         leaf->first_key_size = key_size;
     }
-
-    free(leaf->last_key);
-    leaf->last_key = malloc(key_size);
-    if (!leaf->last_key)
-    {
-        leaf->last_key_size = 0;
-        free(leaf->keys[idx]);
-        leaf->keys[idx] = NULL;
-        free(leaf->values[idx]);
-        leaf->values[idx] = NULL;
-        return -1;
-    }
-    memcpy(leaf->last_key, key, key_size);
-    leaf->last_key_size = key_size;
 
     leaf->current_size += key_size + (vlog_offset == 0 ? value_size : 0) + sizeof(btree_entry_t);
     leaf->num_entries++;
@@ -347,9 +331,11 @@ int btree_builder_add(btree_builder_t *builder, const uint8_t *key, const size_t
     if (builder->current_leaf->current_size >= builder->config.target_node_size &&
         builder->current_leaf->num_entries >= BTREE_MIN_ENTRIES_PER_LEAF)
     {
+        /* the minimum above means the leaf holds entries, so it has a last key to compare with */
         const btree_pending_leaf_t *cur = builder->current_leaf;
-        const int same_key_as_last = cur->last_key != NULL && cur->last_key_size == key_size &&
-                                     memcmp(cur->last_key, key, key_size) == 0;
+        const uint32_t last = cur->num_entries - 1;
+        const int same_key_as_last =
+            cur->entries[last].key_size == key_size && memcmp(cur->keys[last], key, key_size) == 0;
         if (!same_key_as_last && btree_builder_flush_leaf(builder) != 0)
         {
             return -1;
@@ -374,12 +360,18 @@ int btree_builder_add(btree_builder_t *builder, const uint8_t *key, const size_t
         builder->min_key_size = key_size;
     }
 
-    free(builder->max_key);
-    builder->max_key = malloc(key_size);
-    if (!builder->max_key)
+    /* every add replaces the maximum, so the buffer is kept and grown only for a longer key. an
+     * allocation and a free here are paid once for every entry a flush or a merge writes */
+    if (key_size > builder->max_key_cap)
     {
-        builder->max_key_size = 0;
-        return -1;
+        uint8_t *grown = realloc(builder->max_key, key_size);
+        if (!grown)
+        {
+            builder->max_key_size = 0;
+            return -1;
+        }
+        builder->max_key = grown;
+        builder->max_key_cap = key_size;
     }
     memcpy(builder->max_key, key, key_size);
     builder->max_key_size = key_size;
@@ -839,6 +831,7 @@ int btree_builder_finish(btree_builder_t *builder, btree_t **tree)
         t->max_key = builder->max_key;
         t->max_key_size = builder->max_key_size;
         builder->max_key = NULL;
+        builder->max_key_cap = 0;
     }
 
     *tree = t;

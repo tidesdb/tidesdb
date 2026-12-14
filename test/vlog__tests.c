@@ -568,6 +568,84 @@ void test_reclaim_floor_follows_the_builders_still_running(void)
     vlog_close(v);
 }
 
+/* a pass counts the installed tables and only then looks at the floors. a builder whose table
+ * installs after its family was counted is missing from the count, and it has given its floor back
+ * by the time the pass reclaims, so nothing the pass reads at that point still names its values */
+void test_reclaim_spares_a_builder_that_left_while_liveness_was_restated(void)
+{
+    fresh_dir();
+    vlog_t *v = open_store(TDB_COMPRESS_NONE, V_SEG_TARGET);
+
+    const int build_token = vlog_build_enter(v);
+    uint64_t ids[V_MANY];
+    uint8_t *val = pattern(V_MEDIUM, 41);
+    for (int i = 0; i < V_MANY; i++) ids[i] = put(v, val, V_MEDIUM);
+
+    /* the pass begins and counts what is installed, which does not include this builder's table */
+    vlog_live_reset(v);
+
+    /* the table installs and the builder leaves before the pass reaches its reclaim */
+    vlog_build_leave(v, build_token);
+    ASSERT_TRUE(vlog_reclaim(v) == VLOG_OK);
+    for (int i = 0; i < V_MANY; i++) assert_reads(v, ids[i], val, V_MEDIUM);
+
+    /* a pass that begins with the builder gone and still counts nothing takes them */
+    reclaim_keeping(v, NULL, 0);
+    assert_gone(v, ids[0]);
+    free(val);
+    vlog_close(v);
+}
+
+/* the same window for a builder that was not running when the pass began. it holds no floor the
+ * pass could have read, so what covers it is that everything it wrote landed at or above the
+ * segment taking appends when the count started */
+void test_reclaim_spares_a_builder_that_came_and_went_while_liveness_was_restated(void)
+{
+    fresh_dir();
+    vlog_t *v = open_store(TDB_COMPRESS_NONE, V_SEG_TARGET);
+
+    vlog_live_reset(v);
+
+    const int build_token = vlog_build_enter(v);
+    uint64_t ids[V_MANY];
+    uint8_t *val = pattern(V_MEDIUM, 43);
+    for (int i = 0; i < V_MANY; i++) ids[i] = put(v, val, V_MEDIUM);
+    vlog_build_leave(v, build_token);
+
+    ASSERT_TRUE(vlog_reclaim(v) == VLOG_OK);
+    for (int i = 0; i < V_MANY; i++) assert_reads(v, ids[i], val, V_MEDIUM);
+    free(val);
+    vlog_close(v);
+}
+
+/* a builder that found no slot holds no floor at all, so a pass that begins while one is running
+ * cannot say which segments it reached and must take nothing, even once it has left */
+void test_reclaim_spares_an_unslotted_builder_that_left_while_liveness_was_restated(void)
+{
+    fresh_dir();
+    vlog_t *v = open_store(TDB_COMPRESS_NONE, V_SEG_TARGET);
+
+    /* every slot is taken, so the next builder to enter is the one that cannot be described */
+    int slotted[VLOG_MAX_BUILDERS];
+    for (int i = 0; i < VLOG_MAX_BUILDERS; i++) slotted[i] = vlog_build_enter(v);
+    const int unslotted = vlog_build_enter(v);
+    ASSERT_TRUE(unslotted < 0);
+
+    uint64_t ids[V_MANY];
+    uint8_t *val = pattern(V_MEDIUM, 47);
+    for (int i = 0; i < V_MANY; i++) ids[i] = put(v, val, V_MEDIUM);
+
+    /* the slotted builders are gone before the pass begins, so no floor is left to cover these */
+    for (int i = 0; i < VLOG_MAX_BUILDERS; i++) vlog_build_leave(v, slotted[i]);
+
+    vlog_live_reset(v);
+    vlog_build_leave(v, unslotted);
+    ASSERT_TRUE(vlog_reclaim(v) == VLOG_OK);
+    for (int i = 0; i < V_MANY; i++) assert_reads(v, ids[i], val, V_MEDIUM);
+    free(val);
+    vlog_close(v);
+}
+
 /* a sealed segment's descriptor can be taken back while the segment stays usable, so a store
  * holding thousands of them cannot exhaust the process. the value it holds must still read, since
  * an eviction that lost data would be indistinguishable from a reclaim that dropped a live
@@ -1597,6 +1675,11 @@ int main(int argc, char **argv)
     RUN_TEST(test_reclaim_leaves_the_active_segment_alone, tests_passed);
     RUN_TEST(test_reclaim_spares_what_a_builder_may_have_written, tests_passed);
     RUN_TEST(test_reclaim_floor_follows_the_builders_still_running, tests_passed);
+    RUN_TEST(test_reclaim_spares_a_builder_that_left_while_liveness_was_restated, tests_passed);
+    RUN_TEST(test_reclaim_spares_a_builder_that_came_and_went_while_liveness_was_restated,
+             tests_passed);
+    RUN_TEST(test_reclaim_spares_an_unslotted_builder_that_left_while_liveness_was_restated,
+             tests_passed);
     RUN_TEST(test_idle_segments_give_back_their_descriptors, tests_passed);
     RUN_TEST(test_a_value_larger_than_a_segment_is_not_split, tests_passed);
     RUN_TEST(test_chain_stats_follow_the_values_not_the_configuration, tests_passed);

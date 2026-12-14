@@ -221,10 +221,14 @@ static int ce_sink_seal(ce_sink_t *s)
     return TDB_SUCCESS;
 }
 
-/* the boundary partition a key falls in -- the count of boundaries at or below it */
-static int ce_partition_of(const compaction_job_t *job, const uint8_t *key, size_t key_size)
+/* the boundary partition a key falls in -- the count of boundaries at or below it. a sink is fed
+ * keys in ascending order, so the count for one key is never below the count for the key before
+ * it, and the walk starts from that count rather than from the first boundary. started from the
+ * first, a merge into a level of many files compares every key with half of its boundaries */
+static int ce_partition_of(const compaction_job_t *job, const int from, const uint8_t *key,
+                           size_t key_size)
 {
-    int p = 0;
+    int p = from;
     while (p < job->n_boundaries &&
            tdb_key_cmp(key, key_size, job->boundaries[p], job->boundary_sizes[p]) >= 0)
         p++;
@@ -235,7 +239,7 @@ static int ce_partition_of(const compaction_job_t *job, const uint8_t *key, size
 static int ce_sink_maybe_roll(ce_sink_t *s, const compaction_job_t *job, const uint8_t *key,
                               size_t key_size)
 {
-    const int part = ce_partition_of(job, key, key_size);
+    const int part = ce_partition_of(job, s->cur_partition, key, key_size);
     if (s->cur_open)
     {
         /* the two reasons are independent: a partitioned merge still caps each partition's output,
@@ -691,6 +695,9 @@ static int ce_merge_subdivided(const compaction_ctx_t *cx, const compaction_job_
         tasks[i].inputs = inputs;
         tasks[i].n_inputs = n_inputs;
         tasks[i].sink.cx = cx;
+        /* every worker writes outputs of its own, and an interval reaches a table only through the
+         * sink that opened it. each output clones the set, so the workers share it read-only */
+        tasks[i].sink.carried = sink->carried;
         tasks[i].rc = TDB_SUCCESS;
         ce_range_bounds(&tasks[i], job, lo, hi);
         lo = hi;

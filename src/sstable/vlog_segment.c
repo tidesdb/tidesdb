@@ -142,7 +142,7 @@ int vlog_segment_scan_dir(vlog_t *v, uint64_t *numbers, size_t max, size_t *out_
         if (rc != VLOG_OK) break;
         if (removed) continue;
 
-        /* apply the slot limit after removing empty files, including in older stores */
+        /* the slot limit counts only what is left once the empty files are removed */
         if (count >= max)
         {
             rc = VLOG_ERR_FULL;

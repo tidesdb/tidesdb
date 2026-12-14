@@ -615,8 +615,9 @@ Below snapshot isolation this does nothing.
 
 | Code | Cause |
 | --- | --- |
-| `TDB_ERR_INVALID_ARGS` | A `NULL` argument, a zero-length key, or a `base` above what has committed |
+| `TDB_ERR_INVALID_ARGS` | A `NULL` argument, a zero-length key, a transaction already resolved, or a `base` above what has committed |
 | `TDB_ERR_TXN_EXPIRED` | The transaction is no longer active |
+| `TDB_ERR_TXN_ABORTED` | Another thread called `tidesdb_txn_request_abort` on the transaction |
 | `TDB_ERR_MEMORY` | Allocation failed; the transaction is aborted |
 
 ### See Also
@@ -944,7 +945,7 @@ for (int attempt = 0; attempt < MAX_RETRIES; attempt++)
     int rc = tidesdb_txn_commit(txn);
     tidesdb_txn_free(txn);
 
-    if (rc != TDB_ERR_CONFLICT) break;   /* done, or a real failure */
+    if (rc != TDB_ERR_CONFLICT && rc != TDB_ERR_LOCKED) break;   /* done, or a real failure */
 }
 ```
 
@@ -1179,7 +1180,10 @@ A transient I/O failure leaves it prepared for retry, as with
 
 ### Errors
 
-Same as [`tidesdb_txn_commit_prepared`](#tidesdb_txn_commit_prepared).
+| Code | Cause |
+| --- | --- |
+| `TDB_ERR_INVALID_ARGS` | `txn` is `NULL` or not prepared |
+| `TDB_ERR_IO` / `TDB_ERR_MEMORY` | The decision could not be logged; the transaction stays prepared and the call may be retried |
 
 ## tidesdb_recover_prepared
 
@@ -1352,6 +1356,7 @@ rolled back to again.
 | `TDB_ERR_INVALID_ARGS` | `txn` or `name` is `NULL`, or the transaction is already resolved |
 | `TDB_ERR_TXN_EXPIRED` | A timeout has passed; the transaction is aborted by this call |
 | `TDB_ERR_TXN_ABORTED` | Another thread called `tidesdb_txn_request_abort` on the transaction |
+| `TDB_ERR_MEMORY` | The writes that remain could not be indexed again; the transaction is aborted |
 
 ## tidesdb_txn_release_savepoint
 

@@ -342,11 +342,12 @@ static int txn_validate_reads(tdb_txn_t *txn, const tidesdb_source_t *sources, i
 /**
  * txn_validate_writes
  * refuse the commit if any key it writes is read by a prepared batch that cannot yield, and, where
- * the level promises first-committer-wins, if the key has a version above the snapshot -- a
- * committer that finished between the snapshot and now -- or a commit in flight sequenced below
- * this one holds an interval covering it. an interval this commit deletes is probed over its bounds
- * rather than as a key, since a write to the one key spelling its lower bound is not a write inside
- * it, and against the claims in flight below this commit inside it
+ * the level promises first-committer-wins, if the key has a version above its write floor, the
+ * snapshot or the write base noted for the key -- a committer that finished between that point and
+ * now -- or a commit in flight sequenced below this one holds an interval covering it. an interval
+ * this commit deletes is probed over its bounds rather than as a key, since a write to the one key
+ * spelling its lower bound is not a write inside it, always from the snapshot, and against the
+ * claims in flight below this commit inside it
  * @param txn the committing transaction, its sequence drawn
  * @param sources the source stack
  * @param num_sources how many

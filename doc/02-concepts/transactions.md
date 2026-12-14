@@ -41,8 +41,8 @@ usage that will not fall.
 
 | Level | Reads see | Can conflict |
 | --- | --- | --- |
-| `TDB_ISOLATION_READ_UNCOMMITTED` | Everything, including uncommitted writes | No |
-| `TDB_ISOLATION_READ_COMMITTED` *(default)* | The latest committed version, re-read per operation | No |
+| `TDB_ISOLATION_READ_UNCOMMITTED` | Everything, including uncommitted writes | No, except against an undecided prepare |
+| `TDB_ISOLATION_READ_COMMITTED` *(default)* | The latest committed version, re-read per operation | No, except against an undecided prepare |
 | `TDB_ISOLATION_REPEATABLE_READ` | A snapshot frozen at begin | **Yes**, on what it read |
 | `TDB_ISOLATION_SNAPSHOT` | A snapshot frozen at begin | **Yes**, on what it wrote |
 | `TDB_ISOLATION_SERIALIZABLE` | A snapshot frozen at begin | **Yes**, on both |
@@ -53,7 +53,11 @@ choose a level deliberately if a lost update would matter.
 
 The meaningful division is the last column.
 
-**The lower two never fail on conflict.** A commit succeeds if the I/O succeeds. A write is a
+**The lower two check nothing of their own.** A commit succeeds if the I/O succeeds, with two
+exceptions a caller meets rarely: a write to a key an undecided two-phase transaction read is
+refused as a conflict at every level, and a commit held behind a backup's cut for a minute is
+refused as locked. Both are covered in the
+[transaction reference](/reference/transaction#tidesdb_txn_commit). A write is a
 blind overwrite: if another transaction wrote the same key first, that write is simply lost. For
 appending independent records — logs, events, metrics — that is exactly right, and paying for
 conflict detection would be waste.

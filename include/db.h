@@ -140,7 +140,9 @@ typedef enum
  * the call needed, nothing was written, and the remedy is always to try again. it is not confined
  * to the operations that take a family exclusively: a read has to open sstables and walk sources a
  * compaction may be moving, so any get, existence check or iterator step can report it too. treat
- * it as retry, never as absence and never as an error to surface */
+ * it as retry, never as absence and never as an error to surface. a commit or a prepare that
+ * reports it, held behind a backup past the wait bound, has ended its transaction, so there what
+ * is tried again is the whole transaction */
 #define TDB_ERR_LOCKED      -12
 #define TDB_ERR_READONLY    -13
 #define TDB_ERR_TXN_EXPIRED -14
@@ -163,10 +165,9 @@ typedef enum
  * whatever survived instead of what was true */
 #define TDB_ERR_TOO_OLD -17
 
-/*
- * the user tried opening the engine as root, which is not permitted since ownership of the database
- * would belong to the root user, and reopening the engine as regular user would fail.
- */
+/* the open was made as root and refused before anything was created. files root creates belong to
+ * root, so a later open as the intended user would fail on them. posix only, and the remedy is to
+ * open as an unprivileged user, after a chown of the directory if root already made it */
 #define TDB_ERR_ROOT_EXECUTION -18
 
 /**
@@ -688,9 +689,10 @@ long tidesdb_raise_open_file_limit(long desired);
  * memtable_sync_mode included, where zero is the meaningful value TDB_SYNC_NONE
  * @param db out -- the open database handle on success, untouched on failure
  * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS on a bad argument or an unformattable path,
- * TDB_ERR_LOCKED when another handle already holds the directory -- a second open from this
- * process or from any other -- TDB_ERR_MEMORY, TDB_ERR_IO if the directory, manifest, value log or
- * a wal could not be opened, or TDB_ERR_CORRUPTION on a column family config that does not decode
+ * TDB_ERR_ROOT_EXECUTION when the process runs as root on a posix system, TDB_ERR_LOCKED when
+ * another handle already holds the directory -- a second open from this process or from any other
+ * -- TDB_ERR_MEMORY, TDB_ERR_IO if the directory, manifest, value log or a wal could not be
+ * opened, or TDB_ERR_CORRUPTION on a column family config that does not decode
  */
 int tidesdb_open(const tidesdb_config_t *config, tidesdb_t **db);
 
@@ -712,7 +714,7 @@ int tidesdb_close(tidesdb_t *db);
  * tidesdb_create_column_family
  * create a column family and register it in the manifest
  * @param db database handle
- * @param name column family name
+ * @param name column family name, non-empty and shorter than TDB_MAX_CF_NAME_LEN bytes
  * @param config column family configuration, borrowed; its name field is ignored, since the name
  * argument is authoritative and is stamped onto the stored config
  * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS on a bad argument or a config that fails validation,
@@ -987,8 +989,11 @@ int tidesdb_txn_get_ttl(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const u
  * @param value out -- newly allocated value the caller frees
  * @param value_size out -- size of value in bytes
  * @param seq out, may be NULL -- the sequence to pass to tidesdb_txn_set_write_base, also on
- * TDB_ERR_NOT_FOUND
- * @return the codes of tidesdb_txn_get
+ * TDB_ERR_NOT_FOUND. for a key this transaction already wrote, the sequence that write is already
+ * checked from
+ * @return TDB_SUCCESS, TDB_ERR_NOT_FOUND, TDB_ERR_INVALID_ARGS on a NULL txn, cf, key, value or
+ * value_size, an empty key or a finished transaction, TDB_ERR_TXN_EXPIRED if a timeout has passed,
+ * TDB_ERR_TXN_ABORTED, TDB_ERR_MEMORY, or TDB_ERR_IO or TDB_ERR_CORRUPTION from a source read
  */
 int tidesdb_txn_get_latest(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uint8_t *key,
                            size_t key_size, uint8_t **value, size_t *value_size, uint64_t *seq);
@@ -1005,8 +1010,10 @@ int tidesdb_txn_get_latest(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, cons
  * @param key key data
  * @param key_size size of key in bytes
  * @param base the sequence to validate writes of the key from, from tidesdb_txn_get_latest
- * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS on a NULL argument or a base above what has committed,
- * TDB_ERR_TXN_EXPIRED, or TDB_ERR_MEMORY
+ * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS on a NULL argument, an empty key, a finished
+ * transaction or a base above what has committed, TDB_ERR_TXN_EXPIRED, TDB_ERR_TXN_ABORTED, or
+ * TDB_ERR_MEMORY, which aborts the transaction, since a higher base left in force could excuse a
+ * commit the write never saw
  */
 int tidesdb_txn_set_write_base(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uint8_t *key,
                                size_t key_size, uint64_t base);
@@ -1150,7 +1157,8 @@ int tidesdb_txn_single_delete(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, c
  * @param txn transaction
  * @return TDB_SUCCESS, TDB_ERR_CONFLICT when another transaction committed a conflicting write
  * first, TDB_ERR_INVALID_ARGS on a NULL or already-finished txn, TDB_ERR_TXN_EXPIRED once a
- * timeout has passed, TDB_ERR_LOCKED if backup admission times out, or TDB_ERR_MEMORY or TDB_ERR_IO
+ * timeout has passed, TDB_ERR_LOCKED if a backup held commits past its wait bound, which aborts
+ * the transaction as a conflict does, or TDB_ERR_MEMORY or TDB_ERR_IO
  */
 int tidesdb_txn_commit(tidesdb_txn_t *txn);
 
@@ -1222,7 +1230,8 @@ void tidesdb_txn_request_abort(tidesdb_txn_t *txn);
  * @param xid the transaction id to record durably
  * @param xid_size length of xid in bytes, must be greater than zero
  * @return TDB_SUCCESS, TDB_ERR_CONFLICT, TDB_ERR_INVALID_ARGS, TDB_ERR_TXN_EXPIRED,
- *         TDB_ERR_LOCKED if backup admission times out, TDB_ERR_MEMORY or TDB_ERR_IO
+ *         TDB_ERR_LOCKED if a backup held commits past its wait bound, which aborts the
+ *         transaction as a conflict does, TDB_ERR_MEMORY or TDB_ERR_IO
  */
 int tidesdb_txn_prepare(tidesdb_txn_t *txn, const uint8_t *xid, size_t xid_size);
 

@@ -171,8 +171,6 @@ static inline size_t btree_compute_prefix_len(const uint8_t *key1, const size_t 
  * @param current_size current serialized size estimate
  * @param first_key first key in this leaf (for separator)
  * @param first_key_size size of first key
- * @param last_key last key in this leaf
- * @param last_key_size size of last key
  */
 typedef struct btree_pending_leaf_t
 {
@@ -184,8 +182,6 @@ typedef struct btree_pending_leaf_t
     size_t current_size;
     uint8_t *first_key;
     size_t first_key_size;
-    uint8_t *last_key;
-    size_t last_key_size;
 } btree_pending_leaf_t;
 
 /**
@@ -225,8 +221,9 @@ typedef struct btree_level_entry_t
  * @param height levels the finished tree has, counted as the internal levels are built
  * @param min_key minimum key in tree
  * @param min_key_size size of minimum key
- * @param max_key maximum key in tree
+ * @param max_key maximum key in tree, the last key added, held in a buffer the next add reuses
  * @param max_key_size size of maximum key
+ * @param max_key_cap allocated length of max_key, grown when a longer key arrives
  */
 struct btree_builder_t
 {
@@ -256,6 +253,7 @@ struct btree_builder_t
     size_t min_key_size;
     uint8_t *max_key;
     size_t max_key_size;
+    size_t max_key_cap;
 };
 
 /**

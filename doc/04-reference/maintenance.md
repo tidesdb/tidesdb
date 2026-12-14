@@ -21,7 +21,8 @@ land during a busy one.
 ## Thread safety
 
 Every call in this chapter is safe from any thread, and the database stays open to readers and
-writers while one runs. What they do not do is queue behind each other: each can report
+writers while one runs, except that a backup holds new commits for the length of its cut. What
+they do not do is queue behind each other: each can report
 `TDB_ERR_LOCKED`, which always means the work was not done because something else held what it
 needed, never that anything was lost or corrupted. Asking again later is the whole remedy.
 

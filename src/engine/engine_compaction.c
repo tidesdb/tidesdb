@@ -407,7 +407,8 @@ void engine_vlog_gc(tidesdb_t *db)
     /* liveness is restated from the tables installed right now rather than adjusted as they come
      * and go. every sstable already records which segments its separated values live in, so this
      * reads no file and touches no key -- deriving the same answer by scanning every key of every
-     * table would not finish on a store large enough to need reclaiming */
+     * table would not finish on a store large enough to need reclaiming. the reset also takes the
+     * fence the reclaim below stays under, so it comes before the first family is counted */
     vlog_live_reset(db->vlog);
 
     int rc = TDB_SUCCESS;

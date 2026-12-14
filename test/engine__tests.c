@@ -525,7 +525,7 @@ void test_engine_open_keeps_the_duplicate_name_that_holds_data(void)
     engine_open_duplicate_name(ENGINE_TEST_DUP_EMPTY);
 }
 
-#ifndef WIN32
+#ifndef _WIN32
 static uid_t engine_test_fake_root_euid(void)
 {
     return 0;
@@ -536,7 +536,7 @@ static uid_t engine_test_fake_root_euid(void)
  * disk */
 void test_engine_open_as_root(void)
 {
-#ifndef WIN32
+#ifndef _WIN32
     (void)remove_directory(ENGINE_TEST_DB_DIR);
     char db_path[] = ENGINE_TEST_DB_DIR;
     tidesdb_config_t cfg = engine_test_config(db_path);
@@ -7493,6 +7493,34 @@ void test_engine_create_cf_refuses_an_id_past_the_key_prefix(void)
     (void)remove_directory(ENGINE_TEST_DB_DIR);
 }
 
+/* the config holds a name in a fixed field, so the longest name is one byte short of it. a longer
+ * one is an argument the caller can fix, refused as that before anything is created for it, by a
+ * create and by the clone that creates its destination */
+void test_engine_create_cf_refuses_a_name_the_config_cannot_hold(void)
+{
+    (void)remove_directory(ENGINE_TEST_DB_DIR);
+    char db_path[] = ENGINE_TEST_DB_DIR;
+    tidesdb_t *db = NULL;
+    tidesdb_column_family_t *cf = NULL;
+    engine_open_with_cf(db_path, &db, &cf);
+    tidesdb_column_family_config_t cc = tidesdb_default_column_family_config();
+
+    char name[TDB_MAX_CF_NAME_LEN + 1];
+    memset(name, 'n', sizeof(name));
+    name[TDB_MAX_CF_NAME_LEN - 1] = '\0';
+    ASSERT_EQ(tidesdb_create_column_family(db, name, &cc), TDB_SUCCESS);
+    ASSERT_TRUE(tidesdb_get_column_family(db, name) != NULL);
+
+    memset(name, 'm', sizeof(name));
+    name[TDB_MAX_CF_NAME_LEN] = '\0';
+    ASSERT_EQ(tidesdb_create_column_family(db, name, &cc), TDB_ERR_INVALID_ARGS);
+    ASSERT_EQ(tidesdb_clone_column_family(db, "kv", name), TDB_ERR_INVALID_ARGS);
+    ASSERT_TRUE(tidesdb_get_column_family(db, name) == NULL);
+
+    ASSERT_EQ(tidesdb_close(db), TDB_SUCCESS);
+    (void)remove_directory(ENGINE_TEST_DB_DIR);
+}
+
 #define ENGINE_TEST_RT_LO       "r1"
 #define ENGINE_TEST_RT_HI       "r4"
 #define ENGINE_TEST_RT_ROWS_MAX 8
@@ -7928,6 +7956,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_engine_compaction_unlinks_merged_inputs, tests_passed);
     RUN_TEST(test_engine_compaction_leaves_no_orphans_under_load, tests_passed);
     RUN_TEST(test_engine_create_cf_refuses_an_id_past_the_key_prefix, tests_passed);
+    RUN_TEST(test_engine_create_cf_refuses_a_name_the_config_cannot_hold, tests_passed);
     RUN_TEST(test_engine_open_sweeps_orphaned_sstables, tests_passed);
     RUN_TEST(test_engine_open_keeps_sstables_when_manifest_self_healed, tests_passed);
     RUN_TEST(test_engine_runtime_config_rejects_an_unbacked_encoding, tests_passed);

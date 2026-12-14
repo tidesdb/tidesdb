@@ -259,6 +259,11 @@ int vlog_read(vlog_t *vlog, vlog_id_t id, uint8_t **out_value, size_t *out_len);
  * in which case its file is unlinked and its index entries dropped -- no scan, no copying, and no
  * reader excluded, because nothing can resolve into a segment nothing references.
  *
+ * the holds it reads are the ones reported since the last vlog_live_reset, so it also stays below
+ * the fence that reset took. a builder that installed its table and left while the tables were
+ * being counted is in neither the count nor the floors by now, and the fence is what still covers
+ * the segments it wrote
+ *
  * a segment that is mostly dead but not empty is not touched here. emptying it means rewriting the
  * tables that still reference it, which is compaction's work, and vlog_mark_drainable names the
  * segments worth doing that for
@@ -414,7 +419,12 @@ void vlog_live_add(vlog_t *vlog, uint64_t segment, uint64_t bytes, uint64_t coun
  * forgets every reported hold, so the caller can restate liveness from the tables installed right
  * now. liveness is restated rather than adjusted as tables come and go because the two error
  * directions are not equal: an unreported drop only delays reclaiming a segment, while a missed
- * install makes a segment holding live values look empty, and that loses them
+ * install makes a segment holding live values look empty, and that loses them.
+ *
+ * it also takes the fence the next vlog_reclaim stays below, which is the lowest floor a builder
+ * holds at this moment and no higher than the segment taking appends. the caller counts its tables
+ * after this returns, so a table installed too late to be counted has its segments at or above
+ * the fence
  * @param vlog handle
  */
 void vlog_live_reset(vlog_t *vlog);

@@ -57,10 +57,13 @@ Past the transaction's own state, the read walks an ordered list of sources:
 The walk stops on the first source that answers definitively:
 
 ```c,no-compile
-if (r == TDB_SOURCE_FOUND || r == TDB_SOURCE_BUSY) return r;
+if (r != TDB_SOURCE_NOT_FOUND) return r;
 ```
 
-`FOUND` stopping is the newest-first rule paying off. **`BUSY` stopping is the subtle part.**
+Only "this source has no version of the key" lets the walk go on. `FOUND` stopping is the
+newest-first rule paying off, and a source that failed outright — a separated value that did not
+pass its checksum, a device error, an allocation — ends the read with that failure for the same
+reason a busy one does. **`BUSY` stopping is the subtle part.**
 A busy source is one that could not answer right now — a memtable slot being rotated out from
 under the reader, an sstable whose descriptor budget is exhausted. Falling through to an
 older source would find a *stale* version and return it as the answer, because the busy
@@ -253,6 +256,9 @@ The first definitive answer wins:
 - nothing anywhere — `TDB_ERR_NOT_FOUND`
 - a **busy** source — `TDB_ERR_LOCKED`, meaning *ask again*, not *absent*. Rare, because the
   pressure that produces it is waited out inside the read before it is reported
+- a **separated value that cannot be read back** — `TDB_ERR_CORRUPTION` when the bytes fail their
+  checksum, `TDB_ERR_IO` when the device fails, `TDB_ERR_MEMORY` when the copy cannot be
+  allocated. None is retried inside the read
 
 ## The whole path
 
@@ -261,7 +267,7 @@ The first definitive answer wins:
           |
   transaction write set            own writes, own tombstones; read recorded here
           |
-  +-- source stack, newest first -- first FOUND or BUSY wins --------------------+
+  +-- source stack, newest first -- first answer but NOT_FOUND wins -------------+
   |                                                                              |
   |  L0   active memtable            epoch-pinned; version chain, newest <= snap |
   |       sealed memtables           ref-counted; enqueue-before-swap            |

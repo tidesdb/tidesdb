@@ -808,6 +808,53 @@ void test_cursor_resync_refuses_data_corruption(void)
     (void)remove(test_file);
 }
 
+/* a size field within one frame's overhead of its limit. the frame length is the size plus a header
+ * and a footer, and summed in the field's own 32 bits it wraps to a handful of bytes, which every
+ * bound it is then checked against accepts */
+#define CURSOR_WRAPPING_BLOCK_SIZE (UINT32_MAX - BLOCK_MANAGER_BLOCK_HEADER_SIZE + 1)
+
+void test_cursor_refuses_a_block_size_that_wraps_the_frame_sum(void)
+{
+    (void)remove(CURSOR_TEST_FILE);
+    block_manager_t *bm = NULL;
+    ASSERT_EQ(block_manager_open(&bm, CURSOR_TEST_FILE, BLOCK_MANAGER_SYNC_NONE), 0);
+    for (int i = 0; i < 2; i++)
+    {
+        char data[16] = {0};
+        snprintf(data, sizeof(data), "block_%d", i);
+        block_manager_block_t *block = block_manager_block_create(sizeof(data), data);
+        ASSERT_TRUE(block != NULL);
+        ASSERT_TRUE(block_manager_block_write(bm, block) >= 0);
+        (void)block_manager_block_free(block);
+    }
+    uint64_t file_size = 0;
+    ASSERT_EQ(block_manager_get_size(bm, &file_size), 0);
+    ASSERT_EQ(block_manager_close(bm), 0);
+
+    /* the last footer keeps its magic and names a size that wraps */
+    unsigned char wrapping[BLOCK_MANAGER_SIZE_FIELD_SIZE];
+    encode_uint32_le_compat(wrapping, CURSOR_WRAPPING_BLOCK_SIZE);
+    FILE *f = tdb_fopen(CURSOR_TEST_FILE, "r+b");
+    ASSERT_TRUE(f != NULL);
+    ASSERT_EQ(fseek(f, (long)(file_size - BLOCK_MANAGER_FOOTER_SIZE), SEEK_SET), 0);
+    ASSERT_EQ(fwrite(wrapping, 1, sizeof(wrapping), f), sizeof(wrapping));
+    fclose(f);
+
+    ASSERT_EQ(block_manager_open(&bm, CURSOR_TEST_FILE, BLOCK_MANAGER_SYNC_NONE), 0);
+    block_manager_cursor_t *cursor = NULL;
+    ASSERT_EQ(block_manager_cursor_init(&cursor, bm), 0);
+
+    /* a block that size cannot end where the file does, so there is no last block to land on and
+     * none before the end of the file to step back to */
+    ASSERT_EQ(block_manager_cursor_goto_last(cursor), -1);
+    ASSERT_EQ(block_manager_cursor_goto(cursor, file_size), 0);
+    ASSERT_EQ(block_manager_cursor_prev(cursor), -1);
+
+    (void)block_manager_cursor_free(cursor);
+    ASSERT_EQ(block_manager_close(bm), 0);
+    (void)remove(CURSOR_TEST_FILE);
+}
+
 int main(int argc, char **argv)
 {
     INIT_TEST_FILTER(argc, argv);
@@ -827,6 +874,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_cursor_skip_corrupt_refuses_data_corruption, tests_passed);
     RUN_TEST(test_cursor_resync_past_hole, tests_passed);
     RUN_TEST(test_cursor_resync_refuses_data_corruption, tests_passed);
+    RUN_TEST(test_cursor_refuses_a_block_size_that_wraps_the_frame_sum, tests_passed);
     PRINT_TEST_RESULTS(tests_passed, tests_failed);
     return tests_failed > 0 ? 1 : 0;
 }

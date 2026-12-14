@@ -30,7 +30,9 @@
  * @param TDB_SOURCE_NOT_FOUND the source holds no version of the key visible at the snapshot
  * @param TDB_SOURCE_FOUND the source holds a visible version, returned in the out version
  * @param TDB_SOURCE_BUSY the source is transiently unavailable (e.g. layout moved mid-scan); retry
- * @param TDB_SOURCE_CORRUPTION, _IO, _MEMORY terminal value-read failures
+ * @param TDB_SOURCE_CORRUPTION a separated value failed its checksum; terminal, not retried
+ * @param TDB_SOURCE_IO a value read failed at the device; terminal
+ * @param TDB_SOURCE_MEMORY a value read could not allocate; terminal
  */
 typedef enum
 {

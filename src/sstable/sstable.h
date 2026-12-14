@@ -408,9 +408,10 @@ const range_tombstone_set_t *sstable_iter_intervals(const sstable_iter_t *it);
  * sstable_iter_new
  * open a bidirectional cursor over the sstable. the caller must hold its reference for the cursor's
  * lifetime; the cursor takes an additional pin against klog eviction. use_cache reads blocks
- * through the borrowed node cache; a compaction scan passes 0 so a bulk read neither pollutes nor
- * trusts the cache, which a txn iterator (passing 1) wants for locality. the cursor starts
- * unpositioned; seek it before reading.
+ * through the borrowed node cache; a commit's interval probe passes 0 so a bulk read neither
+ * pollutes nor trusts the cache, which a txn iterator (passing 1) wants for locality, and a
+ * compaction input opens through sstable_iter_new_merge instead. the cursor starts unpositioned;
+ * seek it before reading.
  * @param sst the sstable
  * @param use_cache non-zero to read node blocks through the node cache, 0 to read straight from
  * disk
@@ -516,8 +517,8 @@ int sstable_iter_get(sstable_iter_t *it, uint8_t **key, size_t *key_size, uint8_
 
 /**
  * sstable_iter_free
- * free the cursor and the btree it opened; does not drop the sstable reference the caller holds.
- * safe on NULL.
+ * free the cursor and the btree it opened, and release the cursor's own pin; does not drop the
+ * sstable reference the caller holds. safe on NULL.
  * @param it the cursor, may be NULL
  */
 void sstable_iter_free(sstable_iter_t *it);

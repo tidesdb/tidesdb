@@ -20,7 +20,8 @@
  * config is expected already validated and defaulted by the facade
  * @param config the resolved configuration, borrowed (db_path is copied)
  * @param out out -- the open engine on success, owned by the caller (freed by engine_close)
- * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS, TDB_ERR_MEMORY, or TDB_ERR_IO
+ * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS, TDB_ERR_ROOT_EXECUTION when the effective user is
+ *         root, TDB_ERR_MEMORY, or TDB_ERR_IO
  */
 int engine_open(const tidesdb_config_t *config, tidesdb_t **out);
 
@@ -346,8 +347,8 @@ int engine_txn_get_ttl(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *key, size_t 
  * commit a transaction through the db-level commit backend and source stack
  * @param txn the transaction
  * @return TDB_SUCCESS, TDB_ERR_CONFLICT when a conflicting write committed first,
- * TDB_ERR_INVALID_ARGS on a NULL or already-resolved txn, TDB_ERR_TXN_EXPIRED, TDB_ERR_MEMORY, or
- * TDB_ERR_IO
+ * TDB_ERR_INVALID_ARGS on a NULL or already-resolved txn, TDB_ERR_TXN_EXPIRED, TDB_ERR_LOCKED when
+ * a backup held commits past its wait bound, TDB_ERR_MEMORY, or TDB_ERR_IO
  */
 int engine_txn_commit(tidesdb_txn_t *txn);
 
@@ -359,7 +360,8 @@ int engine_txn_commit(tidesdb_txn_t *txn);
  * @param xid the transaction id to record durably
  * @param xid_size length of xid, must be greater than zero
  * @return TDB_SUCCESS, TDB_ERR_CONFLICT when a conflicting write committed first,
- *         TDB_ERR_INVALID_ARGS, TDB_ERR_TXN_EXPIRED, TDB_ERR_MEMORY, or TDB_ERR_IO
+ *         TDB_ERR_INVALID_ARGS, TDB_ERR_TXN_EXPIRED, TDB_ERR_LOCKED when a backup held commits
+ *         past its wait bound, TDB_ERR_MEMORY, or TDB_ERR_IO
  */
 int engine_txn_prepare(tidesdb_txn_t *txn, const uint8_t *xid, size_t xid_size);
 
@@ -368,8 +370,9 @@ int engine_txn_prepare(tidesdb_txn_t *txn, const uint8_t *xid, size_t xid_size);
  * two-phase-commit phase two commit -- apply the prepared batch, then account its bytes, fire
  * commit hooks, and rotate the memtable if it filled, mirroring a single-phase commit
  * @param txn a prepared transaction
- * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS if not prepared, or TDB_ERR_MEMORY or TDB_ERR_IO,
- * either of which leaves the transaction prepared for the coordinator to retry
+ * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS if not prepared, or TDB_ERR_MEMORY, TDB_ERR_IO, or
+ * TDB_ERR_LOCKED when a backup held commits past its wait bound, each of which leaves the
+ * transaction prepared for the coordinator to retry
  */
 int engine_txn_commit_prepared(tidesdb_txn_t *txn);
 
@@ -550,14 +553,30 @@ int engine_txn_contains(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *key, size_t
 
 /**
  * engine_txn_get_latest
- * see tidesdb_txn_get_latest
+ * read the newest committed version of a key through the db-level source stack, with the sequence
+ * it is current as of; the engine half of tidesdb_txn_get_latest
+ * @param txn the transaction
+ * @param cf the column family
+ * @param key the key bytes
+ * @param key_size length of key
+ * @param value out -- newly allocated value the caller frees
+ * @param value_size out -- length of value
+ * @param seq out, may be NULL -- the sequence to hand engine_txn_set_write_base
+ * @return the codes of tdb_txn_get_latest, or TDB_ERR_INVALID_ARGS on a NULL txn or cf
  */
 int engine_txn_get_latest(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *key, size_t key_size,
                           uint8_t **value, size_t *value_size, uint64_t *seq);
 
 /**
  * engine_txn_set_write_base
- * see tidesdb_txn_set_write_base
+ * note the sequence a write of a key is checked from at commit; the engine half of
+ * tidesdb_txn_set_write_base
+ * @param txn the transaction
+ * @param cf the column family
+ * @param key the key bytes
+ * @param key_size length of key
+ * @param base the sequence engine_txn_get_latest reported
+ * @return the codes of tdb_txn_set_write_base, or TDB_ERR_INVALID_ARGS on a NULL txn or cf
  */
 int engine_txn_set_write_base(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *key, size_t key_size,
                               uint64_t base);
@@ -798,13 +817,16 @@ int engine_clone_cf(tidesdb_t *db, const char *src_name, const char *dst_name);
 
 /**
  * engine_backup
- * write a consistent, directly-openable copy of the database into dir -- flush the memtable, then,
- * with compaction frozen and ddl held off, copy the manifest, value log, wals, and every cf's klogs
- * so no copied file can be deleted mid-copy. defined in engine_backup.c
+ * write a consistent, directly-openable copy of the database into dir -- under the ddl lock claim
+ * every family's compaction flag and the value-log reclaim, hold new commits at a sequence bound,
+ * wait for the commits below it, flush, sync, and capture the manifest and the length of every
+ * file, then let commits run and copy those lengths. the claims are kept until the copy ends, so no
+ * copied file can be deleted mid-copy, and no wal is copied since the flush leaves nothing in one.
+ * defined in engine_backup.c
  * @param db the engine
  * @param dir the destination directory, must be absent or empty
- * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS, TDB_ERR_BUSY when compaction cannot be quiesced, or an
- * io or allocation error
+ * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS, TDB_ERR_LOCKED when a claim, the hold on commits or
+ * the drain of the flush queue is not had within its wait bound, or an io or allocation error
  */
 int engine_backup(tidesdb_t *db, const char *dir);
 
@@ -915,7 +937,7 @@ int engine_iter_ttl(tidesdb_iter_t *it, int64_t *ttl);
 int engine_iter_key_value(tidesdb_iter_t *it, uint8_t **key, size_t *key_size, uint8_t **value,
                           size_t *value_size);
 
-#if defined(TDB_TEST_INTERNALS) && !defined(WIN32)
+#if defined(TDB_TEST_INTERNALS) && !defined(_WIN32)
 #include <sys/types.h>
 /**
  * engine_test_set_geteuid

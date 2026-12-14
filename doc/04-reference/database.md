@@ -148,6 +148,7 @@ Either repair is reported through the log at `TDB_LOG_WARN`, not through the ret
 | Code | Cause |
 | --- | --- |
 | `TDB_ERR_INVALID_ARGS` | `config` or `db` is `NULL`, `db_path` is `NULL` or empty, or a path built from `db_path` would not fit the internal path buffer |
+| `TDB_ERR_ROOT_EXECUTION` | The process is running as root on a POSIX system. Refused before anything is created, because files root creates could not be written by a later open as the intended user |
 | `TDB_ERR_LOCKED` | Another handle already holds this directory — a second open from this process, or an open from another process. Close the first handle, or point at a different directory |
 | `TDB_ERR_MEMORY` | Allocation failed while building the handle, the block cache, the arena pool, the memtable, or the worker pools |
 | `TDB_ERR_IO` | The database directory could not be created, or the manifest, value log, or a write-ahead log could not be opened |

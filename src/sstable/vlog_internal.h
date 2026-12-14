@@ -178,6 +178,10 @@ typedef struct
  * @param builds_unslotted builders that found no free slot in build_floors and so cannot be
  *        described individually. any of them stops reclamation entirely, there being no way to say
  *        which segments they might have reached
+ * @param reclaim_fence the segment number the next reclaim must stay below, taken as liveness was
+ *        last reset, or VLOG_BUILD_FLOOR_NONE before any reset. it is the lowest floor held at
+ *        that moment capped at the segment then taking appends, so a builder whose table installs
+ *        after its family was counted is still covered once it has given its floor back
  */
 struct vlog
 {
@@ -215,6 +219,7 @@ struct vlog
     _Atomic(uint64_t) segments_retired;
     _Atomic(uint64_t) build_floors[VLOG_MAX_BUILDERS];
     _Atomic(int) builds_unslotted;
+    _Atomic(uint64_t) reclaim_fence;
 };
 
 /**

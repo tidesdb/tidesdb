@@ -188,6 +188,15 @@ written before it existed has to reach further back than the segment it started 
 receiving a reference the commit separated a moment before a rotation does exactly that, and lowers
 its floor onto that value's own segment.
 
+A pass reads the floors **before** it counts, not when it reclaims. Counting takes time, and a
+flush that installs its table and gives its floors back while the tables are being counted is in
+neither the count nor the floors by the time the pass reclaims, so its segments would read as empty
+and unheld. The pass therefore takes a **fence** as it zeroes the totals, the lowest floor held at
+that moment and no higher than the segment then taking appends, and reclaims only below it. A
+holder running when the pass began is under its own floor, and one that arrived later wrote at or
+above that segment, so the fence covers both however quickly they finish. What it holds back is
+picked up by the next pass, whose count includes the table.
+
 ### What it costs
 
 Tier one is free: an unlink and an in-memory index purge. Tier two costs one read and one write per
@@ -260,8 +269,8 @@ bytes, or it will credit a codec with data written before it was configured.
 
 ## Recovery
 
-On open, every segment in the directory is adopted in ascending number order and its blocks are
-scanned to rebuild the id index. Appends then go to a **fresh** segment rather than extending
+On open, files holding only a block-manager header are removed, then every segment left in the
+directory is adopted in ascending number order and its blocks are scanned to rebuild the id index. Appends then go to a **fresh** segment rather than extending
 the newest recovered one, so a segment sealed before a restart stays immutable across it.
 
 Nothing is ever copied within the store, so **an id names one block for its whole life** and a
@@ -285,6 +294,7 @@ segment is unlinked whole when it is eventually dropped, so there is no gap to r
 | Of two entries for one id, the higher segment wins | The store copies nothing, so this cannot arise from its own operation; the tiebreak is defensive, resolving a duplicate deterministically rather than by scan order |
 | A reclaim never marks the active segment | It is still growing, so the share of it that is live says nothing yet, and rewriting values into the very segment being emptied would not converge |
 | A reclaim never retires the segment taking appends | A pass decides a slot is reclaimable and only then retires it, and a roll landing between the two makes the slot it chose the active one. Retiring it unlinks the open file, and every later append then spins on a slot that never reopens and reports the store as out of room. The decision reads the active slot per segment rather than once per pass, and the retire itself re-reads it after claiming the eviction window, under the roll lock. A roll opens its successor, which then reads open and empty, and only afterwards publishes it as active, all under that lock, so read without it a successor in that window looks sealed and reclaimable. Under it no roll is between the two, and a roll that starts later claims only a slot reading absent, so the reading is final |
+| A reclaim stays below the floors as they stood when its count began | A table installed after its family was counted is missing from the count, and its builder has given its floor back by the time the pass reclaims, so only the floors read before the count still cover it |
 | A segment is marked only when at least half of it is dead | Below that, the rewrite it costs the next compaction is more than the space it returns |
 | Liveness is decided by the caller's set, never by the index alone | The index holds dropped values until their segment drains, so it would report garbage as live |
 | Every block carries its own id, and reads check it | A stale index must produce an error, never another value's bytes |

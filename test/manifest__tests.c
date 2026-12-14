@@ -1162,6 +1162,119 @@ void test_manifest_self_heals_on_corruption(void)
     remove(test_path);
 }
 
+/* a file read whole into a buffer and written back, which is all the damage tests below need */
+#define MANIFEST_DAMAGE_BUF 1024
+#define MANIFEST_DAMAGE_BIT 0x04
+
+static size_t manifest_damage_read(const char *path, unsigned char *buf)
+{
+    FILE *f = tdb_fopen(path, "rb");
+    ASSERT_TRUE(f != NULL);
+    const size_t n = fread(buf, 1, MANIFEST_DAMAGE_BUF, f);
+    fclose(f);
+    ASSERT_TRUE(n > BLOCK_MANAGER_HEADER_SIZE && n < MANIFEST_DAMAGE_BUF);
+    return n;
+}
+
+static void manifest_damage_write(const char *path, const unsigned char *buf, const size_t n)
+{
+    FILE *f = tdb_fopen(path, "wb");
+    ASSERT_TRUE(f != NULL);
+    ASSERT_EQ(fwrite(buf, 1, n, f), n);
+    fclose(f);
+}
+
+/* three commits, one sstable each, so the log has a first, a middle and a last block */
+static void manifest_damage_build(const char *path)
+{
+    remove(path);
+    tidesdb_manifest_t *m = tidesdb_manifest_open(path);
+    ASSERT_TRUE(m != NULL);
+    for (int i = 1; i <= 3; i++)
+    {
+        ASSERT_EQ(tidesdb_manifest_add_sstable(m, 1, 1, (uint64_t)i * 100, 1000, 65536,
+                                               MANIFEST_NO_PARTITION),
+                  0);
+        ASSERT_EQ(tidesdb_manifest_commit(m, path, 1), 0);
+    }
+    tidesdb_manifest_close(m);
+}
+
+/* one flipped bit in the middle block, in each of the three places a read can trip on. the blocks
+ * after it are whole, so this is rot and not a tear, and an open that took it for a tear would
+ * leave the engine to sweep the tables those blocks name as orphans */
+void test_manifest_rot_in_the_middle_is_not_taken_for_a_torn_tail(void)
+{
+    const char *test_path = "." PATH_SEPARATOR "test_manifest_mid_rot";
+    enum
+    {
+        ROT_SIZE_FIELD,
+        ROT_CHECKSUM,
+        ROT_PAYLOAD,
+        ROT_PLACES
+    };
+
+    for (int place = 0; place < ROT_PLACES; place++)
+    {
+        manifest_damage_build(test_path);
+        unsigned char buf[MANIFEST_DAMAGE_BUF];
+        const size_t n = manifest_damage_read(test_path, buf);
+
+        const size_t first = BLOCK_MANAGER_HEADER_SIZE;
+        const size_t middle = first + BLOCK_MANAGER_BLOCK_HEADER_SIZE +
+                              decode_uint32_le_compat(buf + first) + BLOCK_MANAGER_FOOTER_SIZE;
+        size_t at = middle;
+        if (place == ROT_CHECKSUM) at = middle + BLOCK_MANAGER_SIZE_FIELD_SIZE;
+        if (place == ROT_PAYLOAD) at = middle + BLOCK_MANAGER_BLOCK_HEADER_SIZE + 1;
+        ASSERT_TRUE(at < n);
+        buf[at] ^= MANIFEST_DAMAGE_BIT;
+        manifest_damage_write(test_path, buf, n);
+
+        tidesdb_manifest_t *m = tidesdb_manifest_open(test_path);
+        ASSERT_TRUE(m != NULL);
+        ASSERT_TRUE(tidesdb_manifest_self_healed(m));
+        ASSERT_TRUE(tidesdb_manifest_has_sstable(m, 1, 1, 100)); /* the prefix is kept */
+        tidesdb_manifest_close(m);
+
+        /* the log was rewritten from the prefix, so the damage is gone from the file */
+        m = tidesdb_manifest_open(test_path);
+        ASSERT_TRUE(m != NULL);
+        ASSERT_FALSE(tidesdb_manifest_self_healed(m));
+        ASSERT_TRUE(tidesdb_manifest_has_sstable(m, 1, 1, 100));
+        tidesdb_manifest_close(m);
+    }
+    remove(test_path);
+}
+
+/* the log appends at the end of the file, so a commit made after an open that tolerated a torn tail
+ * has to land where the next replay can reach it, not behind the torn bytes */
+void test_manifest_commit_after_a_torn_tail_survives_the_next_open(void)
+{
+    const char *test_path = "." PATH_SEPARATOR "test_manifest_torn_then_commit";
+    manifest_damage_build(test_path);
+    unsigned char buf[MANIFEST_DAMAGE_BUF];
+    const size_t n = manifest_damage_read(test_path, buf);
+    manifest_damage_write(test_path, buf, n - BLOCK_MANAGER_FOOTER_SIZE); /* no footer */
+
+    tidesdb_manifest_t *m = tidesdb_manifest_open(test_path);
+    ASSERT_TRUE(m != NULL);
+    ASSERT_FALSE(tidesdb_manifest_self_healed(m)); /* a tear loses nothing that was committed */
+    ASSERT_TRUE(tidesdb_manifest_has_sstable(m, 1, 1, 200));
+    ASSERT_FALSE(tidesdb_manifest_has_sstable(m, 1, 1, 300));
+    ASSERT_EQ(tidesdb_manifest_add_sstable(m, 1, 1, 400, 1000, 65536, MANIFEST_NO_PARTITION), 0);
+    ASSERT_EQ(tidesdb_manifest_commit(m, test_path, 1), 0);
+    tidesdb_manifest_close(m);
+
+    m = tidesdb_manifest_open(test_path);
+    ASSERT_TRUE(m != NULL);
+    ASSERT_FALSE(tidesdb_manifest_self_healed(m));
+    ASSERT_TRUE(tidesdb_manifest_has_sstable(m, 1, 1, 100));
+    ASSERT_TRUE(tidesdb_manifest_has_sstable(m, 1, 1, 200));
+    ASSERT_TRUE(tidesdb_manifest_has_sstable(m, 1, 1, 400));
+    tidesdb_manifest_close(m);
+    remove(test_path);
+}
+
 void test_manifest_cf_registry(void)
 {
     tidesdb_manifest_t *manifest = tidesdb_manifest_open(TEST_MANIFEST_PATH);
@@ -1558,6 +1671,8 @@ int main(int argc, char **argv)
     RUN_TEST(test_manifest_large_uint64_roundtrip, tests_passed);
     RUN_TEST(test_manifest_binary_format_roundtrip, tests_passed);
     RUN_TEST(test_manifest_self_heals_on_corruption, tests_passed);
+    RUN_TEST(test_manifest_rot_in_the_middle_is_not_taken_for_a_torn_tail, tests_passed);
+    RUN_TEST(test_manifest_commit_after_a_torn_tail_survives_the_next_open, tests_passed);
     RUN_TEST(test_manifest_cf_registry, tests_passed);
     RUN_TEST(test_manifest_cf_isolation, tests_passed);
     RUN_TEST(test_manifest_an_abandoned_half_batch_lands_on_the_next_commit, tests_passed);

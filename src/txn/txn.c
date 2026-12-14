@@ -14,6 +14,7 @@
 
 #include "base/encoding/serialization.h" /* tdb_encode_be64 for the abort record */
 #include "base/log.h"
+#include "internal/types.h" /* TDB_TTL_NONE, what a noted sequence carries for a lifetime */
 #include "range_tombstone/range_tombstone.h" /* the successor the prefix form of a range delete is expressed with */
 #include "txn_internal.h"
 
@@ -368,27 +369,29 @@ uint64_t tdb_txn_read_floor(const tdb_txn_t *txn)
     return tdb_txn_snapshot_floor(txn);
 }
 
-/* the store half of a get, at a ceiling the caller holds -- the external source stack at that
- * snapshot, absorbing a transient busy internally, with the read recorded for validation when the
- * level keeps a read set */
+/* the store half of a get, at a ceiling the caller keeps readable, its own held ceiling or, for a
+ * latest read, the watermark above a snapshot that holds the floor -- the external source stack at
+ * that ceiling, absorbing a transient busy internally, with the read recorded for validation when
+ * the level keeps a read set */
 static int txn_get_store(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_t key_size,
-                         const tidesdb_source_t *sources, int num_sources, const uint64_t snapshot,
+                         const tidesdb_source_t *sources, int num_sources, const uint64_t ceiling,
                          uint8_t **value, size_t *value_size, int64_t *ttl, int record_read)
 {
     for (int attempt = 0; attempt < TDB_TXN_BUSY_RETRY_MAX; attempt++)
     {
         tidesdb_source_version_t v;
         const tidesdb_source_result_t r =
-            tidesdb_source_stack_get(sources, num_sources, cf_index, key, key_size, snapshot, &v);
+            tidesdb_source_stack_get(sources, num_sources, cf_index, key, key_size, ceiling, &v);
 
-        /* record the read for conflict validation. an absent read is recorded at the snapshot so a
-         * later insert is caught; a hit is recorded at the version's seq. only when tracking and
+        /* record the read for conflict validation. an absent read is recorded at the ceiling it
+         * was read at so a later insert is caught; a hit is recorded at the version's seq, and the
+         * read set keeps the lowest of them for a key read more than once. only when tracking and
          * only for the levels that keep a read set. a failed record cannot guarantee isolation */
         const int track = record_read && txn->readset;
 
         if (r == TDB_SOURCE_NOT_FOUND)
         {
-            if (track && tidesdb_readset_record(txn->readset, cf_index, key, key_size, snapshot) !=
+            if (track && tidesdb_readset_record(txn->readset, cf_index, key, key_size, ceiling) !=
                              TDB_SUCCESS)
                 return TDB_ERR_MEMORY;
             return TDB_ERR_NOT_FOUND;
@@ -504,6 +507,16 @@ int tdb_txn_record_scan(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *lo, si
         atomic_load_explicit(&txn->snapshot_seq, memory_order_acquire));
 }
 
+/**
+ * txn_seq_lookup
+ * read the sequence a per-key set holds for a key
+ * @param set the write bases or the read marks, NULL before the first is noted
+ * @param cf_index the key's family
+ * @param key the key bytes
+ * @param key_size length of key
+ * @param seq out -- the sequence held, untouched when there is none
+ * @return 1 when the set holds a sequence for the key, 0 when it does not
+ */
 static int txn_seq_lookup(const tidesdb_writeset_t *set, uint32_t cf_index, const uint8_t *key,
                           size_t key_size, uint64_t *seq)
 {
@@ -516,7 +529,17 @@ static int txn_seq_lookup(const tidesdb_writeset_t *set, uint32_t cf_index, cons
     return 1;
 }
 
-/* store seq for a key unless a lower one is stored */
+/**
+ * txn_seq_keep_lowest
+ * note a sequence for a key in a per-key set unless the set already holds one at or below it. the
+ * set is created on first use and published for the stats sweep before anything is put in it
+ * @param slot the transaction's write bases or its read marks
+ * @param cf_index the key's family
+ * @param key the key bytes
+ * @param key_size length of key
+ * @param seq the sequence to note
+ * @return TDB_SUCCESS or TDB_ERR_MEMORY
+ */
 static int txn_seq_keep_lowest(_Atomic(tidesdb_writeset_t *) *slot, uint32_t cf_index,
                                const uint8_t *key, size_t key_size, uint64_t seq)
 {
@@ -530,7 +553,7 @@ static int txn_seq_keep_lowest(_Atomic(tidesdb_writeset_t *) *slot, uint32_t cf_
         atomic_store_explicit(slot, set, memory_order_release);
     }
     return tidesdb_writeset_put(set, cf_index, key, key_size, (const uint8_t *)&seq, sizeof(seq),
-                                -1, 0);
+                                TDB_TTL_NONE, 0);
 }
 
 uint64_t txn_write_floor(const tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key,
@@ -562,7 +585,7 @@ int tdb_txn_get_latest(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, si
                             NULL, 1);
     }
 
-    /* own write: hand out the floor that write is already checked from */
+    /* a key this transaction wrote is handed the floor that write is already checked from */
     tidesdb_writeset_op_t own;
     if (tidesdb_writeset_lookup(txn->writeset, cf_index, key, key_size, &own))
     {
@@ -577,8 +600,8 @@ int tdb_txn_get_latest(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, si
                                  value_size, NULL, 1);
     if (rc != TDB_SUCCESS && rc != TDB_ERR_NOT_FOUND) return rc;
 
-    /* keep the first latest read: a writer that ignored the caller's lock and committed before a
-     * second read must still conflict */
+    /* the first latest read of a key is the one kept, since a writer that ignored the caller's
+     * lock and committed before a second read must still conflict */
     const int mrc = txn_seq_keep_lowest(&txn->read_marks, cf_index, key, key_size, latest);
     if (mrc != TDB_SUCCESS)
     {
@@ -771,8 +794,9 @@ int tdb_txn_pin_snapshot(tdb_txn_t *txn, const uint64_t seq)
     if (seq < atomic_load_explicit(&txn->snapshot_seq, memory_order_acquire))
     {
         atomic_store_explicit(&txn->snapshot_seq, seq, memory_order_release);
-        /* bases may sit above the new snapshot; dropping them only makes the check stricter.
-         * emptied, not freed: the stats sweep may be reading the set */
+        /* bases may sit above the new snapshot; dropping them only makes the check stricter. the
+         * set is emptied rather than freed, since the stats sweep may be reading it, and a
+         * truncate to nothing rebuilds nothing, so it has no way to fail */
         tidesdb_writeset_t *bases = atomic_load_explicit(&txn->bases, memory_order_acquire);
         if (bases) (void)tidesdb_writeset_truncate(bases, 0);
         for (int i = 0; i < txn->num_sp; i++) txn->sp_base_counts[i] = 0;

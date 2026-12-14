@@ -275,14 +275,6 @@ static int txn_probe_range_newer(const tidesdb_source_t *sources, int num_source
     return TDB_ERR_IO;
 }
 
-/* whether the level validates what it read at commit -- repeatable read and serializable. snapshot
- * keeps a read set for the version its writes are validated against, and validates no read */
-static int txn_validates_reads(const tdb_txn_t *txn)
-{
-    return txn->isolation == TDB_ISOLATION_REPEATABLE_READ ||
-           txn->isolation == TDB_ISOLATION_SERIALIZABLE;
-}
-
 /**
  * txn_validate_reads
  * refuse the commit if any key it read has a newer version -- committed into the store above the

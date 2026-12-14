@@ -19,6 +19,16 @@
 
 #define BTREE_ARENA_ALIGNMENT 8
 
+/* the payload length a cached node is stored under. a node is a parsed structure and not a run of
+ * bytes, so it has none, while a blob sharing the cache is always stored under its size, and that
+ * difference is how a get tells which of the two it was handed */
+#define BTREE_NODE_CACHE_PAYLOAD_LEN 0
+
+/* what a cache lookup for a node found */
+#define BTREE_NODE_CACHE_HIT     1
+#define BTREE_NODE_CACHE_MISS    0
+#define BTREE_NODE_CACHE_FOREIGN (-1)
+
 /* initial entry capacity of a pending leaf during btree construction; the array doubles
  * on overflow so this only sets the smallest meaningful allocation */
 #define BTREE_PENDING_LEAF_INITIAL_CAP 64

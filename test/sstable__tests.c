@@ -1369,6 +1369,100 @@ void test_get_at_seq_version_chain(void)
     (void)remove_directory(TEST_SSTABLE_DIR);
 }
 
+/* the size of the stand-in blob planted where a node belongs, large enough that reading it as a
+ * parsed node stays inside it */
+#define TEST_SSTABLE_FOREIGN_BLOB_BYTES 4096
+
+/* the size of the stand-in planted where the bloom directory belongs, which is never the
+ * directory's own */
+#define TEST_SSTABLE_FOREIGN_DIR_BYTES 1
+
+static void foreign_payload_reclaim(void *payload, void *ctx)
+{
+    (void)ctx;
+    free(payload);
+}
+
+/* open the single-key sstable over a fresh cache and plant a payload at one of its offsets before
+ * anything has read it, which is the state a file whose offsets cross kinds leaves the cache in */
+static sstable_t *open_with_planted_payload(uint64_t id, cache_t *cache, fd_manager_t *fdm,
+                                            int at_root, size_t bytes)
+{
+    tidesdb_manifest_entry_t entry;
+    full_sstable_entry(&entry, id);
+    sstable_t *sst = NULL;
+    ASSERT_EQ(sstable_open_from_manifest(&sst, TEST_SSTABLE_DIR, "cf", &entry,
+                                         BLOCK_MANAGER_SYNC_NONE, NULL, cache, fdm, NULL, NULL),
+              TDB_SUCCESS);
+
+    const uint64_t offset = at_root ? (uint64_t)sst->root_offset : sst->bloom_dir_offset;
+    uint8_t *payload = calloc(1, bytes);
+    ASSERT_TRUE(payload != NULL);
+    ASSERT_EQ(cache_put(cache, sst->cache_key_prefix, offset, payload, bytes, bytes,
+                        foreign_payload_reclaim, NULL, NULL),
+              1);
+    return sst;
+}
+
+/* the nodes and the bloom blobs of one sstable share the cache under one key space. a file whose
+ * bloom directory names the offset of a node leaves a blob cached there, and a descent that took it
+ * for a parsed node read a present key as absent */
+void test_get_refuses_a_cached_blob_where_a_node_belongs(void)
+{
+    (void)remove_directory(TEST_SSTABLE_DIR);
+    ASSERT_EQ(mkdir(TEST_SSTABLE_DIR, TEST_SSTABLE_DIR_PERMISSIONS), 0);
+    build_versioned_sstable(430);
+
+    cache_t *cache = cache_create(NULL);
+    ASSERT_TRUE(cache != NULL);
+    fd_manager_t fdm;
+    ASSERT_EQ(fd_manager_init(&fdm, 0), 0);
+    sstable_t *sst =
+        open_with_planted_payload(430, cache, &fdm, 1, TEST_SSTABLE_FOREIGN_BLOB_BYTES);
+
+    uint8_t *value = NULL;
+    size_t value_size = 0;
+    uint64_t vlog_offset = 0, seq = 0;
+    int64_t ttl = 0;
+    uint8_t deleted = 0;
+    const int rc = sstable_get(sst, (const uint8_t *)"vk", 2, &value, &value_size, &vlog_offset,
+                               &seq, &ttl, &deleted);
+
+    /* the key is in the file, so the only honest answers are the value or an error */
+    ASSERT_TRUE(rc != TDB_ERR_NOT_FOUND);
+    ASSERT_TRUE(rc != TDB_SUCCESS);
+    free(value);
+
+    sstable_close(sst);
+    fd_manager_destroy(&fdm);
+    cache_destroy(cache);
+    (void)remove_directory(TEST_SSTABLE_DIR);
+}
+
+/* the other direction. an entry cached at the bloom directory's offset that is not a blob of the
+ * directory's size is not the directory, and a reader handed it would parse past its end. the
+ * probe goes without the filter instead and the tree still answers */
+void test_get_refuses_a_cached_entry_that_is_not_the_bloom_blob(void)
+{
+    (void)remove_directory(TEST_SSTABLE_DIR);
+    ASSERT_EQ(mkdir(TEST_SSTABLE_DIR, TEST_SSTABLE_DIR_PERMISSIONS), 0);
+    build_versioned_sstable(431);
+
+    cache_t *cache = cache_create(NULL);
+    ASSERT_TRUE(cache != NULL);
+    fd_manager_t fdm;
+    ASSERT_EQ(fd_manager_init(&fdm, 0), 0);
+    sstable_t *sst = open_with_planted_payload(431, cache, &fdm, 0, TEST_SSTABLE_FOREIGN_DIR_BYTES);
+    ASSERT_TRUE(sst->bloom_dir_size > TEST_SSTABLE_FOREIGN_DIR_BYTES);
+
+    assert_vk_at(sst, UINT64_MAX, "v5", 5);
+
+    sstable_close(sst);
+    fd_manager_destroy(&fdm);
+    cache_destroy(cache);
+    (void)remove_directory(TEST_SSTABLE_DIR);
+}
+
 /* the iterator walks every key forward then backward, and a seek lands on the search key */
 void test_iter_forward_and_backward(void)
 {
@@ -1699,6 +1793,8 @@ int main(int argc, char **argv)
     RUN_TEST(test_get_borrows_a_root_held_across_reads, tests_passed);
     RUN_TEST(test_open_from_manifest_preallocation_tail, tests_passed);
     RUN_TEST(test_get_at_seq_version_chain, tests_passed);
+    RUN_TEST(test_get_refuses_a_cached_blob_where_a_node_belongs, tests_passed);
+    RUN_TEST(test_get_refuses_a_cached_entry_that_is_not_the_bloom_blob, tests_passed);
     RUN_TEST(test_iter_forward_and_backward, tests_passed);
     RUN_TEST(test_builder_klog_bytes_grows_as_entries_are_added, tests_passed);
     RUN_TEST(test_iter_seek_lands_on_the_first_key_at_or_above_the_target, tests_passed);

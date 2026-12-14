@@ -666,6 +666,39 @@ int btree_node_read_with_codec(block_manager_t *bm, const int64_t offset, btree_
 }
 
 /**
+ * btree_node_cache_get
+ * pin a cached node, refusing an entry that was not stored as one. the sstable keeps its bloom
+ * blobs in the same cache under the same key space, so a file whose offsets name a blob where a
+ * node belongs would otherwise hand the blob's bytes back as a parsed node
+ * @param tree btree instance holding a node cache
+ * @param offset node offset in the file
+ * @param node out -- the pinned node on a hit
+ * @param pin out -- the cache pin on a hit
+ * @return BTREE_NODE_CACHE_HIT, BTREE_NODE_CACHE_MISS, or BTREE_NODE_CACHE_FOREIGN when the entry
+ * at this offset is not a node
+ */
+static int btree_node_cache_get(btree_t *tree, const int64_t offset, btree_node_t **node,
+                                cache_entry_t **pin)
+{
+    void *payload = NULL;
+    size_t payload_len = 0;
+    cache_entry_t *held = NULL;
+    if (!cache_get(tree->node_cache, tree->cache_key_prefix, (uint64_t)offset, &payload,
+                   &payload_len, &held))
+        return BTREE_NODE_CACHE_MISS;
+
+    if (payload_len != BTREE_NODE_CACHE_PAYLOAD_LEN)
+    {
+        cache_release(held);
+        return BTREE_NODE_CACHE_FOREIGN;
+    }
+
+    *node = (btree_node_t *)payload;
+    *pin = held;
+    return BTREE_NODE_CACHE_HIT;
+}
+
+/**
  * btree_node_read_cached
  * read a node, going through the node cache when the tree has one; the cache stores the
  * deserialized node keyed by (cache_key_prefix, offset), a hit returns the pinned node and a miss
@@ -689,12 +722,8 @@ int btree_node_read_cached(btree_t *tree, const int64_t offset, btree_node_t **n
                                           tree->config.codec_count, tree->config.arena_pool,
                                           (uint32_t)tree->config.target_node_size);
 
-    void *payload = NULL;
-    if (cache_get(tree->node_cache, tree->cache_key_prefix, (uint64_t)offset, &payload, NULL, pin))
-    {
-        *node = (btree_node_t *)payload;
-        return 0;
-    }
+    int got = btree_node_cache_get(tree, offset, node, pin);
+    if (got != BTREE_NODE_CACHE_MISS) return got == BTREE_NODE_CACHE_HIT ? 0 : -1;
 
     /* miss -- read and parse the node, then insert it. cache_put takes ownership of the node, or on
      * a concurrent duplicate insert or a full cache reclaims it, so re-get to pin whichever copy
@@ -710,14 +739,11 @@ int btree_node_read_cached(btree_t *tree, const int64_t offset, btree_node_t **n
      * used figure lets the cache hold several times the budget it was given */
     const size_t cost =
         sizeof(btree_node_t) + (fresh->arena ? arena_bytes_reserved(fresh->arena) : 0);
-    (void)cache_put(tree->node_cache, tree->cache_key_prefix, (uint64_t)offset, fresh, 0, cost,
-                    btree_node_cache_reclaim, NULL, NULL);
+    (void)cache_put(tree->node_cache, tree->cache_key_prefix, (uint64_t)offset, fresh,
+                    BTREE_NODE_CACHE_PAYLOAD_LEN, cost, btree_node_cache_reclaim, NULL, NULL);
 
-    if (cache_get(tree->node_cache, tree->cache_key_prefix, (uint64_t)offset, &payload, NULL, pin))
-    {
-        *node = (btree_node_t *)payload;
-        return 0;
-    }
+    got = btree_node_cache_get(tree, offset, node, pin);
+    if (got != BTREE_NODE_CACHE_MISS) return got == BTREE_NODE_CACHE_HIT ? 0 : -1;
 
     /* the just-inserted node was evicted before this get, rare; fall back to a direct owned read */
     return btree_node_read_with_codec(tree->bm, offset, node, tree->config.codec,

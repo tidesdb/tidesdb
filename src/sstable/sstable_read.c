@@ -89,12 +89,51 @@ static block_manager_block_t *sstable_bloom_read_block(sstable_t *sst, uint64_t 
     return block;
 }
 
+/* what a cache lookup for a bloom blob found */
+#define SSTABLE_BLOOM_CACHE_HIT     1
+#define SSTABLE_BLOOM_CACHE_MISS    0
+#define SSTABLE_BLOOM_CACHE_FOREIGN (-1)
+
+/**
+ * sstable_bloom_cache_get
+ * pin a cached bloom blob, refusing an entry that is not a blob of the size the directory records.
+ * the btree keeps its parsed nodes in the same cache under the same key space, stored under no
+ * length at all, so a file whose directory names a node's offset would otherwise have the node's
+ * memory read as filter bits, and one naming a blob twice at two sizes would read past the smaller
+ * @param sst the sstable owning the borrowed cache
+ * @param offset byte offset of the blob's block
+ * @param size the size the directory records for the blob
+ * @param out_data out -- the pinned blob bytes on a hit
+ * @param out_pin out -- the cache pin on a hit
+ * @return SSTABLE_BLOOM_CACHE_HIT, SSTABLE_BLOOM_CACHE_MISS, or SSTABLE_BLOOM_CACHE_FOREIGN when
+ * the entry at this offset is not a blob of that size
+ */
+static int sstable_bloom_cache_get(sstable_t *sst, uint64_t offset, uint32_t size,
+                                   const uint8_t **out_data, void **out_pin)
+{
+    void *payload = NULL;
+    size_t payload_len = 0;
+    cache_entry_t *pin = NULL;
+    if (!cache_get(sst->node_cache, sst->cache_key_prefix, offset, &payload, &payload_len, &pin))
+        return SSTABLE_BLOOM_CACHE_MISS;
+
+    if (payload_len != size)
+    {
+        cache_release(pin);
+        return SSTABLE_BLOOM_CACHE_FOREIGN;
+    }
+
+    *out_data = (const uint8_t *)payload;
+    *out_pin = pin;
+    return SSTABLE_BLOOM_CACHE_HIT;
+}
+
 /**
  * sstable_bloom_fetch_cached
  * fetch a partitioned_bloom_filter blob through the block cache, keyed in the sstable's namespace
- * by the blob's klog offset so it cannot collide with a btree node; a miss reads the blob once,
- * hands it to the cache, and re-gets to pin whichever copy won. keeping the blob cached is what
- * stops a probe from re-reading and re-checksumming a whole partition per key
+ * by the blob's klog offset, which no btree node shares in a file the builder wrote; a miss reads
+ * the blob once, hands it to the cache, and re-gets to pin whichever copy won. keeping the blob
+ * cached is what stops a probe from re-reading and re-checksumming a whole partition per key
  * @param sst the sstable owning the klog and the borrowed cache
  * @param offset byte offset of the blob's block
  * @param size the size the directory records for the blob
@@ -105,14 +144,12 @@ static block_manager_block_t *sstable_bloom_read_block(sstable_t *sst, uint64_t 
 static int sstable_bloom_fetch_cached(sstable_t *sst, uint64_t offset, uint32_t size,
                                       const uint8_t **out_data, void **out_pin)
 {
-    void *payload = NULL;
-    cache_entry_t *pin = NULL;
-    if (cache_get(sst->node_cache, sst->cache_key_prefix, offset, &payload, NULL, &pin))
-    {
-        *out_data = (const uint8_t *)payload;
-        *out_pin = pin;
-        return 0;
-    }
+    /* a blob of no bytes would be stored under the length a parsed node is, and could not be told
+     * from one */
+    if (size == 0) return -1;
+
+    int got = sstable_bloom_cache_get(sst, offset, size, out_data, out_pin);
+    if (got != SSTABLE_BLOOM_CACHE_MISS) return got == SSTABLE_BLOOM_CACHE_HIT ? 0 : -1;
 
     block_manager_block_t *block = sstable_bloom_read_block(sst, offset, size);
     if (!block) return -1;
@@ -131,15 +168,11 @@ static int sstable_bloom_fetch_cached(sstable_t *sst, uint64_t offset, uint32_t 
     (void)cache_put(sst->node_cache, sst->cache_key_prefix, offset, blob, size, size,
                     sstable_bloom_cache_reclaim, NULL, NULL);
 
-    if (cache_get(sst->node_cache, sst->cache_key_prefix, offset, &payload, NULL, &pin))
-    {
-        *out_data = (const uint8_t *)payload;
-        *out_pin = pin;
-        return 0;
-    }
+    got = sstable_bloom_cache_get(sst, offset, size, out_data, out_pin);
+    if (got == SSTABLE_BLOOM_CACHE_HIT) return 0;
 
-    /* evicted before the get, rare; a failed fetch probes as may-present so the klog still answers
-     */
+    /* evicted before the get, which is rare, or the offset already held something that is not
+     * this blob. a failed fetch probes as may-present so the klog still answers */
     return -1;
 }
 

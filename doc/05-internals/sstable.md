@@ -110,6 +110,11 @@ small directory of partition first-keys stays resident. The partition blobs are 
 demand and live in the block cache, which means **the filter's memory cost is bounded by the
 cache rather than by the data size**.
 
+The blobs share that cache, and its key space, with the parsed btree nodes of the same table. A
+blob is stored under its byte length and a node under none, and each reader refuses an entry of the
+other kind, so a file whose offsets cross the two reads as an error rather than as memory of the
+wrong shape.
+
 The directory holds each partition's *full* first key, so routing a query to its partition is
 exact. That matters: an approximate routing could send a query to the wrong partition and get
 a false negative, and a bloom filter that can report a false negative is worse than no filter.

@@ -549,6 +549,20 @@ void engine_txn_free(tidesdb_txn_t *txn);
 int engine_txn_contains(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *key, size_t key_size);
 
 /**
+ * engine_txn_get_latest
+ * see tidesdb_txn_get_latest
+ */
+int engine_txn_get_latest(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *key, size_t key_size,
+                          uint8_t **value, size_t *value_size, uint64_t *seq);
+
+/**
+ * engine_txn_set_write_base
+ * see tidesdb_txn_set_write_base
+ */
+int engine_txn_set_write_base(tidesdb_txn_t *txn, cf_t *cf, const uint8_t *key, size_t key_size,
+                              uint64_t base);
+
+/**
  * engine_txn_get_notrack
  * read a key without recording it into the conflict footprint; for uniqueness probes
  * @param txn the transaction

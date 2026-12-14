@@ -179,6 +179,24 @@ int tdb_txn_get_ttl(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_
                     const tidesdb_source_t *sources, int num_sources, int64_t *ttl);
 
 /**
+ * tdb_txn_get_latest
+ * see tidesdb_txn_get_latest
+ * @return the same codes as tdb_txn_get
+ */
+int tdb_txn_get_latest(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_t key_size,
+                       const tidesdb_source_t *sources, int num_sources, uint8_t **value,
+                       size_t *value_size, uint64_t *seq);
+
+/**
+ * tdb_txn_set_write_base
+ * see tidesdb_txn_set_write_base
+ * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS when base is above the decided watermark, or
+ * TDB_ERR_MEMORY
+ */
+int tdb_txn_set_write_base(tdb_txn_t *txn, uint32_t cf_index, const uint8_t *key, size_t key_size,
+                           uint64_t base);
+
+/**
  * tdb_txn_get_notrack
  * like tdb_txn_get but does not record the read into the conflict footprint; for uniqueness probes
  * that must not add read-write antidependencies

@@ -538,6 +538,91 @@ semantics at snapshot isolation. If the value read decides what you write, use
 
 Same as [`tidesdb_txn_get`](#tidesdb_txn_get).
 
+## tidesdb_txn_get_latest
+
+Read the newest committed version of a key, for a caller that holds its own lock on it.
+
+### Synopsis
+
+```c
+int tidesdb_txn_get_latest(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uint8_t *key,
+                           size_t key_size, uint8_t **value, size_t *value_size, uint64_t *seq);
+```
+
+### Description
+
+Like [`tidesdb_txn_get`](#tidesdb_txn_get), but at snapshot isolation and above it reads the
+newest committed version rather than the version at the transaction's snapshot. It is meant for a
+caller that serialises writers of the key with its own lock (a row lock, for example) and reads
+under that lock, as a locking read does in a lock-based database.
+
+`*seq`, if `seq` is not `NULL`, receives the sequence the result is current as of, also when the
+key is absent (`TDB_ERR_NOT_FOUND`). Pass it to
+[`tidesdb_txn_set_write_base`](#tidesdb_txn_set_write_base) after writing the key. The read alone
+changes nothing at commit: a write of the key is still checked from the snapshot until it is
+given a base.
+
+The transaction's own buffered write is returned as by `tidesdb_txn_get`, with `*seq` set to the
+sequence that write is already checked from. The first latest read of each key is remembered for
+the life of the transaction. The read is recorded into the conflict footprint like any other.
+
+Below snapshot isolation this is `tidesdb_txn_get` and `*seq` is 0. At
+`TDB_ISOLATION_REPEATABLE_READ` that means the snapshot's version, not the newest.
+
+Ownership is the same as `tidesdb_txn_get`: free `*value` with
+[`tidesdb_free`](/reference/database#tidesdb_free).
+
+### Errors
+
+Same as [`tidesdb_txn_get`](#tidesdb_txn_get).
+
+### See Also
+
+[`tidesdb_txn_set_write_base`](#tidesdb_txn_set_write_base)
+
+## tidesdb_txn_set_write_base
+
+Check a write at commit against versions newer than the latest read it was based on.
+
+### Synopsis
+
+```c
+int tidesdb_txn_set_write_base(tidesdb_txn_t *txn, tidesdb_column_family_t *cf, const uint8_t *key,
+                               size_t key_size, uint64_t base);
+```
+
+### Description
+
+At snapshot isolation and above a write is refused at commit when its key has a version committed
+after the snapshot. After writing a key from a
+[`tidesdb_txn_get_latest`](#tidesdb_txn_get_latest) read, call this with the `seq` that read
+returned: the write is then refused only by a version committed after `base`. Call it after the
+write.
+
+It is also valid for a key that every writer commits together with such a key, such as the index
+entries of a row whose data key was read with `tidesdb_txn_get_latest`. Using it for a write that
+was not based on the key as it stood at `base` can overwrite a commit the caller never saw.
+
+- The lowest base given for a key is kept; a base at or below the snapshot means the snapshot.
+- A base is never above the key's first `tidesdb_txn_get_latest` in the transaction, so a writer
+  that ignored the caller's lock and committed between two latest reads still conflicts.
+- [`tidesdb_txn_rollback_to_savepoint`](#tidesdb_txn_rollback_to_savepoint) drops the bases given
+  after the savepoint.
+
+Below snapshot isolation this does nothing.
+
+### Errors
+
+| Code | Cause |
+| --- | --- |
+| `TDB_ERR_INVALID_ARGS` | A `NULL` argument, a zero-length key, or a `base` above what has committed |
+| `TDB_ERR_TXN_EXPIRED` | The transaction is no longer active |
+| `TDB_ERR_MEMORY` | Allocation failed; the transaction is aborted |
+
+### See Also
+
+[`tidesdb_txn_get_latest`](#tidesdb_txn_get_latest)
+
 ## tidesdb_txn_read_snapshot
 
 Report the sequence the transaction's reads filter at.

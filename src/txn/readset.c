@@ -24,7 +24,7 @@
  * @param cf_index target column family prefix index
  * @param key allocated key bytes
  * @param key_size length of key
- * @param seq highest sequence observed for the key
+ * @param seq lowest sequence observed for the key
  */
 typedef struct
 {
@@ -161,11 +161,12 @@ int tidesdb_readset_record(tidesdb_readset_t *rs, uint32_t cf_index, const uint8
 
     pthread_rwlock_wrlock(&rs->lock);
 
-    /* keep the higher observed seq for a key already read */
+    /* keep the lower observed seq for a key already read: reads at different ceilings (a snapshot
+     * read and a tidesdb_txn_get_latest) must all still hold at commit */
     const int existing = readset_index(rs, cf_index, key, key_size);
     if (existing >= 0)
     {
-        if (seq > rs->entries[existing].seq) rs->entries[existing].seq = seq;
+        if (seq < rs->entries[existing].seq) rs->entries[existing].seq = seq;
         pthread_rwlock_unlock(&rs->lock);
         return TDB_SUCCESS;
     }

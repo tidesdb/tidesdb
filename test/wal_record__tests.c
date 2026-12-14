@@ -157,6 +157,44 @@ void test_wal_reference_to_a_zero_id_is_refused(void)
     free(buf);
 }
 
+/* the widest index the encoder writes, as its varint, and one too wide for the field as the same
+ * length of varint, whose low bits name another family */
+#define TEST_WAL_CF_VARINT_BYTES 5
+static const uint8_t test_wal_cf_widest[TEST_WAL_CF_VARINT_BYTES] = {0xff, 0xff, 0xff, 0xff, 0x0f};
+static const uint8_t test_wal_cf_too_wide[TEST_WAL_CF_VARINT_BYTES] = {0x81, 0x80, 0x80, 0x80,
+                                                                       0x10};
+
+/* a family index is a varint on disk and a fixed width in memory, so a record can carry one that
+ * does not fit. it was narrowed and the entry applied to the family its low bits named */
+void test_wal_family_index_wider_than_its_field_is_refused(void)
+{
+    tidesdb_wal_entry_t in[1];
+    in[0] = mk(UINT32_MAX, 1, -1, 0, "k", "v");
+
+    const size_t need = tidesdb_wal_batch_size(TDB_WAL_KIND_WRITE_BATCH, NULL, 0, in, 1);
+    uint8_t *buf = malloc(need);
+    ASSERT_TRUE(buf != NULL);
+    const size_t wrote =
+        tidesdb_wal_batch_encode(TDB_WAL_KIND_WRITE_BATCH, NULL, 0, in, 1, buf, need);
+
+    size_t at = wrote;
+    for (size_t i = 0; i + TEST_WAL_CF_VARINT_BYTES <= wrote && at == wrote; i++)
+        if (memcmp(buf + i, test_wal_cf_widest, TEST_WAL_CF_VARINT_BYTES) == 0) at = i;
+    ASSERT_TRUE(at < wrote);
+
+    /* as written it decodes, to the index it was given */
+    tidesdb_wal_cursor_t c;
+    tidesdb_wal_entry_t e;
+    ASSERT_EQ(tidesdb_wal_cursor_init(&c, buf, wrote), 0);
+    ASSERT_EQ(tidesdb_wal_cursor_next(&c, &e), 1);
+    ASSERT_TRUE(e.cf_index == UINT32_MAX);
+
+    memcpy(buf + at, test_wal_cf_too_wide, TEST_WAL_CF_VARINT_BYTES);
+    ASSERT_EQ(tidesdb_wal_cursor_init(&c, buf, wrote), 0);
+    ASSERT_EQ(tidesdb_wal_cursor_next(&c, &e), -1);
+    free(buf);
+}
+
 /* an empty batch encodes a valid header and decodes to zero entries */
 void test_wal_empty_batch(void)
 {
@@ -299,6 +337,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_wal_encode_guards, tests_passed);
     RUN_TEST(test_wal_bad_header, tests_passed);
     RUN_TEST(test_wal_truncated, tests_passed);
+    RUN_TEST(test_wal_family_index_wider_than_its_field_is_refused, tests_passed);
     PRINT_TEST_RESULTS(tests_passed, tests_failed);
     return tests_failed > 0 ? 1 : 0;
 }

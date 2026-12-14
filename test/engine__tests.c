@@ -525,7 +525,7 @@ void test_engine_open_keeps_the_duplicate_name_that_holds_data(void)
     engine_open_duplicate_name(ENGINE_TEST_DUP_EMPTY);
 }
 
-#ifndef WIN32
+#ifndef _WIN32
 static uid_t engine_test_fake_root_euid(void)
 {
     return 0;
@@ -536,7 +536,7 @@ static uid_t engine_test_fake_root_euid(void)
  * disk */
 void test_engine_open_as_root(void)
 {
-#ifndef WIN32
+#ifndef _WIN32
     (void)remove_directory(ENGINE_TEST_DB_DIR);
     char db_path[] = ENGINE_TEST_DB_DIR;
     tidesdb_config_t cfg = engine_test_config(db_path);

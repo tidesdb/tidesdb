@@ -183,6 +183,11 @@ lacking the operations the engine needs.
 **`TDB_ERR_CORRUPTION`** — a column family configuration blob did not decode. A damaged manifest
 does *not* produce this; it self-heals and logs at warn level.
 
+**`TDB_ERR_ROOT_EXECUTION`** — the process is running as root, which a POSIX build refuses before
+it creates anything. Run as the unprivileged user that should own the database. If root created
+the directory on an earlier version, `chown -R` it to that user first. The same applies to the
+test suite and the benchmark driver, which open databases of their own.
+
 **It opens but logs a self-heal warning** — the manifest was damaged and was rebuilt from the
 sstables. The data is intact. Investigate the storage; check nothing else is writing into the
 directory.

@@ -163,10 +163,9 @@ typedef enum
  * whatever survived instead of what was true */
 #define TDB_ERR_TOO_OLD -17
 
-/*
- * the user tried opening the engine as root, which is not permitted since ownership of the database
- * would belong to the root user, and reopening the engine as regular user would fail.
- */
+/* the open was made as root and refused before anything was created. files root creates belong to
+ * root, so a later open as the intended user would fail on them. posix only, and the remedy is to
+ * open as an unprivileged user, after a chown of the directory if root already made it */
 #define TDB_ERR_ROOT_EXECUTION -18
 
 /**
@@ -688,9 +687,10 @@ long tidesdb_raise_open_file_limit(long desired);
  * memtable_sync_mode included, where zero is the meaningful value TDB_SYNC_NONE
  * @param db out -- the open database handle on success, untouched on failure
  * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS on a bad argument or an unformattable path,
- * TDB_ERR_LOCKED when another handle already holds the directory -- a second open from this
- * process or from any other -- TDB_ERR_MEMORY, TDB_ERR_IO if the directory, manifest, value log or
- * a wal could not be opened, or TDB_ERR_CORRUPTION on a column family config that does not decode
+ * TDB_ERR_ROOT_EXECUTION when the process runs as root on a posix system, TDB_ERR_LOCKED when
+ * another handle already holds the directory -- a second open from this process or from any other
+ * -- TDB_ERR_MEMORY, TDB_ERR_IO if the directory, manifest, value log or a wal could not be
+ * opened, or TDB_ERR_CORRUPTION on a column family config that does not decode
  */
 int tidesdb_open(const tidesdb_config_t *config, tidesdb_t **db);
 

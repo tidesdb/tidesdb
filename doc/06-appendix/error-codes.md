@@ -32,6 +32,7 @@ Every public function returns `TDB_SUCCESS` (0) or one of these. They are negati
 | `TDB_ERR_NO_SPACE` | -15 | The device or filesystem is out of space |
 | `TDB_ERR_TXN_ABORTED` | -16 | Another thread aborted the transaction through `tidesdb_txn_request_abort` |
 | `TDB_ERR_TOO_OLD` | -17 | The sequence asked for is older than the oldest reconstructable point in time |
+| `TDB_ERR_ROOT_EXECUTION` | -18 | The database was opened as root on a POSIX system, which is refused |
 
 ## The two that mean "ask again"
 

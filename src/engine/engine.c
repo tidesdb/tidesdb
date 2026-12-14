@@ -623,36 +623,45 @@ static int engine_open_threads(tidesdb_t *db)
     return TDB_SUCCESS;
 }
 
-#ifndef WIN32
+#ifndef _WIN32
+#define ENGINE_ROOT_UID 0 /* the uid the superuser runs as */
 #ifdef TDB_TEST_INTERNALS
+/* where the effective uid is read from, replaceable so a test can pose as root without being it */
 static _Thread_local uid_t (*engine_geteuid_fn)(void) = geteuid;
 
 void engine_test_set_geteuid(uid_t (*fn)(void))
 {
     engine_geteuid_fn = fn ? fn : geteuid;
 }
-#define ENGINE_GETEUID() engine_geteuid_fn()
-#else
-#define ENGINE_GETEUID() geteuid()
-#endif
 #endif
 
+/* the effective uid an open is judged by */
+static uid_t engine_effective_uid(void)
+{
+#ifdef TDB_TEST_INTERNALS
+    return engine_geteuid_fn();
+#else
+    return geteuid();
+#endif
+}
+#endif
+
+/**
+ * engine_check_privileges
+ * refuse an open made as root, whose files a later open as the intended user could not write
+ * @return TDB_SUCCESS, or TDB_ERR_ROOT_EXECUTION when the effective user is root
+ */
 static int engine_check_privileges(void)
 {
-/* Hard stop when someone tries opening the engine as root / with sudo */
-#ifndef WIN32
-    if (ENGINE_GETEUID() == 0) /* 0 is root's uid */
+#ifndef _WIN32
+    if (engine_effective_uid() == ENGINE_ROOT_UID)
     {
         TDB_DEBUG_LOG(TDB_LOG_ERROR,
-                      "cannot open TidesDB as root; run as an unprivileged user. "
-                      "If the database is already owned by root, change its ownership "
-                      "to the intended user and group with: "
-                      "chown -R <user>:<group> <database_path>");
-
+                      "open refused as root, run as the unprivileged user that owns the database "
+                      "directory and chown the directory to it if root created it");
         return TDB_ERR_ROOT_EXECUTION;
     }
 #endif
-
     return TDB_SUCCESS;
 }
 
@@ -800,9 +809,8 @@ int engine_create_cf_locked(tidesdb_t *db, const char *name,
                             const tidesdb_column_family_config_t *config)
 {
     if (!db || !name || name[0] == '\0' || !config) return TDB_ERR_INVALID_ARGS;
-    /* a name the config cannot hold whole is the caller's to shorten. left to the stamp below it
-     * would be cut to fit, and the manifest, which takes the name as given, would refuse it only
-     * after an id was spent and with an error that names the disk */
+    /* a name the config cannot hold whole is the caller's to shorten. the manifest would refuse it
+     * only after an id was spent, and with an error that names the disk */
     if (strnlen(name, TDB_MAX_CF_NAME_LEN) >= TDB_MAX_CF_NAME_LEN) return TDB_ERR_INVALID_ARGS;
     if (atomic_load_explicit(&db->closing, memory_order_acquire)) return TDB_ERR_INVALID_DB;
     if (cf_registry_get_by_name(db->cfs, name)) return TDB_ERR_EXISTS;

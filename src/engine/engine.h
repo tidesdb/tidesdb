@@ -20,7 +20,8 @@
  * config is expected already validated and defaulted by the facade
  * @param config the resolved configuration, borrowed (db_path is copied)
  * @param out out -- the open engine on success, owned by the caller (freed by engine_close)
- * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS, TDB_ERR_MEMORY, or TDB_ERR_IO
+ * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS, TDB_ERR_ROOT_EXECUTION when the effective user is
+ *         root, TDB_ERR_MEMORY, or TDB_ERR_IO
  */
 int engine_open(const tidesdb_config_t *config, tidesdb_t **out);
 
@@ -915,7 +916,7 @@ int engine_iter_ttl(tidesdb_iter_t *it, int64_t *ttl);
 int engine_iter_key_value(tidesdb_iter_t *it, uint8_t **key, size_t *key_size, uint8_t **value,
                           size_t *value_size);
 
-#if defined(TDB_TEST_INTERNALS) && !defined(WIN32)
+#if defined(TDB_TEST_INTERNALS) && !defined(_WIN32)
 #include <sys/types.h>
 /**
  * engine_test_set_geteuid

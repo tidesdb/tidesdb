@@ -6,6 +6,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/.
  */
+#include <math.h>
+
 #include "../src/base/log.h"
 #include "../src/column_family/cf_config.h"
 #include "test_utils.h"
@@ -203,6 +205,14 @@ void test_cf_config_validate(void)
 
     /* a tombstone density ratio outside [0, 1] is rejected */
     c.tombstone_density_trigger = 2.0;
+    ASSERT_EQ(cf_config_validate(&c, &reg), -1);
+    c.tombstone_density_trigger = 0.25;
+
+    /* a value that is not a number is inside neither range, though it is outside neither bound */
+    c.bloom_fpr = (double)NAN;
+    ASSERT_EQ(cf_config_validate(&c, &reg), -1);
+    c.bloom_fpr = 0.01;
+    c.tombstone_density_trigger = (double)NAN;
     ASSERT_EQ(cf_config_validate(&c, &reg), -1);
     c.tombstone_density_trigger = 0.25;
 

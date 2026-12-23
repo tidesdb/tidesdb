@@ -2521,7 +2521,7 @@ void test_engine_backup_existing_empty_directory(void)
 typedef struct
 {
     tidesdb_t *db;
-    int (*apply)(void *ctx, const tidesdb_wal_entry_t *entries, int count);
+    int (*apply)(void *ctx, void *held, const tidesdb_wal_entry_t *entries, int count);
     pthread_t thread;
     int rc;
 } engine_backup_race_t;
@@ -2537,18 +2537,22 @@ static void *engine_backup_runner(void *arg)
 
 /* start the actual backup between the two entry writes of a single transaction. release the
  * second entry when backup gates writers (fixed) or rotates the half-applied batch (regression). */
-static int engine_backup_split_apply(void *ctx, const tidesdb_wal_entry_t *entries, int count)
+static int engine_backup_split_apply(void *ctx, void *held, const tidesdb_wal_entry_t *entries,
+                                     int count)
 {
     engine_backup_race_t *race = engine_backup_race;
     ASSERT_EQ(count, 2);
-    ASSERT_EQ(race->apply(ctx, entries, 1), 0);
+    /* the first entry goes into the commit's hold without releasing it, the way the real apply
+     * keeps it for the rest of the batch */
+    ASSERT_EQ(tidesdb_l0_apply_entries(race->db->l0, (tidesdb_memtable_t *)held, entries, 1),
+              TDB_SUCCESS);
     const uint64_t generation = atomic_load(&race->db->active_wal_gen);
     ASSERT_EQ(pthread_create(&race->thread, NULL, engine_backup_runner, race), 0);
     for (int tick = 0; tick < ENGINE_BACKUP_APPLY_WAIT_TICKS; tick++)
     {
         if (atomic_load(&race->db->clock->backup_bound) != 0 ||
             atomic_load(&race->db->active_wal_gen) != generation)
-            return race->apply(ctx, entries + 1, 1);
+            return race->apply(ctx, held, entries + 1, 1);
         usleep(ENGINE_BACKUP_APPLY_WAIT_US);
     }
     ASSERT_TRUE(0);

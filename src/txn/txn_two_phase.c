@@ -45,7 +45,7 @@ int tdb_txn_prepare(tdb_txn_t *txn, const tdb_txn_backend_t *backend,
     int count = 0;
     uint64_t seq = 0;
     const int rc = txn_write_phase(txn, backend, sources, num_sources, TDB_WAL_KIND_PREPARE, xid,
-                                   xid_size, &entries, &count, &seq);
+                                   xid_size, &entries, &count, &seq, NULL);
     if (rc != TDB_SUCCESS)
     {
         free(xid_copy);
@@ -75,10 +75,13 @@ int tdb_txn_prepare(tdb_txn_t *txn, const tdb_txn_backend_t *backend,
  * @param xid_size length of xid
  * @param entries the batch entries, or NULL for a decision record
  * @param count number of entries
+ * @param held receives the backend's hold on where the record went when its entries are applied
+ *             next, or NULL to take none
  * @return TDB_SUCCESS, TDB_ERR_MEMORY, or TDB_ERR_IO
  */
 static int txn_append_record(const tdb_txn_backend_t *backend, uint8_t kind, const uint8_t *xid,
-                             size_t xid_size, const tidesdb_wal_entry_t *entries, int count)
+                             size_t xid_size, const tidesdb_wal_entry_t *entries, int count,
+                             void **held)
 {
     const size_t size = tidesdb_wal_batch_size(kind, xid, xid_size, entries, (size_t)count);
     uint8_t *buf = malloc(size);
@@ -91,7 +94,7 @@ static int txn_append_record(const tdb_txn_backend_t *backend, uint8_t kind, con
         free(buf);
         return TDB_ERR_INVALID_ARGS;
     }
-    const int wr = backend->wal_append(backend->ctx, buf, size);
+    const int wr = backend->wal_append(backend->ctx, buf, size, held);
     free(buf);
     return wr == 0 ? TDB_SUCCESS : TDB_ERR_IO;
 }
@@ -122,8 +125,9 @@ int tdb_txn_commit_prepared(tdb_txn_t *txn, const tdb_txn_backend_t *backend)
     /* the COMMIT record carries the write set, so it is both the decision and the only durable copy
      * the batch needs. recovery replays it inline like an ordinary write batch, at this sequence
      * and in this generation, which makes a second replay land exactly where the first one did */
+    void *held = NULL;
     const int wr = txn_append_record(backend, TDB_WAL_KIND_COMMIT, txn->xid, txn->xid_size,
-                                     txn->prepared_entries, txn->prepared_count);
+                                     txn->prepared_entries, txn->prepared_count, &held);
     if (wr != TDB_SUCCESS)
     {
         /* stays prepared -- the coordinator retries, and the retry draws another sequence, so the
@@ -134,9 +138,10 @@ int tdb_txn_commit_prepared(tdb_txn_t *txn, const tdb_txn_backend_t *backend)
         return wr;
     }
 
-    /* durable now, so apply and mark visible. a failed in-memory apply is recovered from the COMMIT
-     * record on the next open */
-    (void)backend->apply(backend->ctx, txn->prepared_entries, txn->prepared_count);
+    /* durable now, so apply where the record went and mark visible. a failed in-memory apply is
+     * recovered from the COMMIT record on the next open, and the apply releases the hold either
+     * way */
+    (void)backend->apply(backend->ctx, held, txn->prepared_entries, txn->prepared_count);
 
     txn->commit_seq = seq;
     tidesdb_mvcc_mark(txn->clock, seq, 1);
@@ -296,7 +301,7 @@ int tdb_txn_rollback_prepared(tdb_txn_t *txn, const tdb_txn_backend_t *backend)
         free(buf);
         return TDB_ERR_INVALID_ARGS;
     }
-    const int wr = backend->wal_append(backend->ctx, buf, size);
+    const int wr = backend->wal_append(backend->ctx, buf, size, NULL);
     free(buf);
     if (wr != 0) return TDB_ERR_IO; /* stays prepared -- retry */
 

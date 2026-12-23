@@ -181,8 +181,9 @@ static void engine_flush_one(tidesdb_t *db, tidesdb_memtable_t *imm, uint64_t ti
     engine_cf_index_array_release(db, cfs, view);
 
     /* read before the install, which retires the immutable and frees it on the way through. the
-     * value is settled by then -- a reference is only ever added to the active memtable, and this
-     * one was sealed and its writers drained before the build started */
+     * value is settled by then -- a reference is only ever added to the active memtable or to one a
+     * commit still holds from its log append, and this one was sealed and its writers, those holds
+     * among them, drained before the build started */
     const int held = atomic_load_explicit(&imm->vlog_token, memory_order_acquire);
 
     /* a flush that did not install leaves the immutable queued and unflushed, so drop the claim

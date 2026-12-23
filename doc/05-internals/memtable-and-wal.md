@@ -205,6 +205,12 @@ that log when the rotation happens — waiting for its record to reach the file 
 full durability, and waiting for ring space under any mode. The committer therefore holds a **pin
 on the memtable** across the append — holding the memtable is what holds the log open. Any change
 that shortens that pin risks operating on a freed block manager.
+
+The same pin runs on through the apply. `tidesdb_l0_wal_append_held` hands the memtable back still
+pinned and the commit applies its entries into it, sealed or not, before releasing it. The sealed
+memtable's flush waits for its pinned writers before it reads the skip list, then unlinks the log,
+so an entry applied to whichever memtable was active by then would be in neither the flushed table
+nor any log, and a clean close frees the active memtable without flushing it.
 :::
 
 ## Where an append stops waiting
@@ -463,6 +469,7 @@ rather than applied, and surfaces through
 | --- | --- |
 | Enqueue before swapping the active slot | Otherwise a reader sees neither copy and reports a live key absent |
 | A pinned memtable keeps its log alive | Rotation does not drain the ring; a committer may still be waiting on that file |
+| A commit's entries land in the memtable its log record went to | That memtable's flush unlinks the record, so entries applied elsewhere survive neither a crash nor a clean close. `test_l0_held_apply_lands_where_its_record_went` |
 | A log is unlinked only after `flushed` | Until L1 has the data, the log is the only durable copy |
 | A log that will never be written to is unlinked, not just closed | An abandoned log is scanned, replayed and given a memtable on every subsequent open |
 | Logs are replayed in generation order | Ordering comes from the file name; nothing else records it |

@@ -320,9 +320,9 @@ int tidesdb_l0_get_at_seq(tidesdb_l0_t *l0, uint32_t cf_index, const uint8_t *ke
 
 /**
  * tidesdb_l0_apply
- * make one committed write visible in the active memtable's skip_list without touching the WAL; the
- * commit's durable WAL batch was already appended by tidesdb_l0_wal_append_one. this is the apply
- * half of the transaction commit backend
+ * make one committed write visible in the active memtable's skip_list without touching the WAL,
+ * pinning that memtable for this call alone. a commit applies through tidesdb_l0_apply_held
+ * instead, so its entries land in the memtable its WAL record went to
  * @param l0 the subsystem
  * @param cf_index the column family's prefix index
  * @param key the caller's key bytes (unprefixed)
@@ -365,8 +365,8 @@ int tidesdb_l0_apply_held(tidesdb_l0_t *l0, tidesdb_memtable_t *held, uint32_t c
  * make one committed range delete visible in the active memtable, covering every key in [lo, hi)
  * in its column family from this sequence on. it is one entry however many keys it covers, and it
  * shadows keys already written as well as keys not written yet, so it is not the same thing as
- * deleting the keys that happen to be there. the apply half of a commit that deleted a range, the
- * WAL batch already appended by the backend
+ * deleting the keys that happen to be there. it pins the active memtable for this call alone; a
+ * commit that deleted a range applies through tidesdb_l0_apply_range_tombstone_held instead
  * @param l0 the subsystem
  * @param cf_index the column family's prefix index
  * @param lo the caller's inclusive lower bound (unprefixed), which must not be empty
@@ -486,8 +486,9 @@ void tidesdb_l0_set_vlog(tidesdb_l0_t *l0, vlog_t *vlog);
 /**
  * tidesdb_l0_apply_reference
  * make one committed write visible whose value was already appended to the shared value log, so
- * the memtable holds the id and the logical length rather than the bytes. the apply half of a
- * commit that separated the value, and otherwise identical to tidesdb_l0_apply
+ * the memtable holds the id and the logical length rather than the bytes, and otherwise identical
+ * to tidesdb_l0_apply; a commit that separated the value applies through
+ * tidesdb_l0_apply_reference_held instead
  * @param l0 the subsystem
  * @param cf_index the column family's prefix index
  * @param key the caller's key bytes (unprefixed)

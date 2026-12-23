@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../src/base/encoding/serialization.h"
 #include "../src/base/errors.h" /* TDB_ERR_BUSY */
 #include "../src/memtable/memtable.h"
 #include "test_utils.h"
@@ -1028,6 +1029,88 @@ void test_l0_sync_active_wal(void)
     (void)remove(wal_path);
 }
 
+#define HELD_RECORD_SIZE 64
+#define HELD_KEY         "K"
+#define HELD_KEY_SIZE    2
+#define HELD_SEQ         1
+
+/* a commit's entries land in the memtable its WAL record went to even when a rotation comes between
+ * the append and the apply. that memtable's flush unlinks the log the record is in, so an entry
+ * applied to the fresh active instead would be in neither the flushed sstable nor any log that
+ * replays it, and a close that frees the active memtable on the strength of its log loses it. the
+ * held memtable also counts as a writer until the hold is released, which is what makes its flush
+ * wait for the entry */
+void test_l0_held_apply_lands_where_its_record_went(void)
+{
+    tidesdb_l0_t *l0 = l0_in_memory(L0_BUFFER_SIZE);
+    ASSERT_TRUE(l0 != NULL);
+
+    uint8_t record[HELD_RECORD_SIZE];
+    memset(record, 'h', sizeof(record));
+    tidesdb_memtable_t *held = NULL;
+    ASSERT_EQ(tidesdb_l0_wal_append_held(l0, record, sizeof(record), &held), TDB_SUCCESS);
+    ASSERT_TRUE(held != NULL);
+
+    ASSERT_EQ(tidesdb_l0_rotate(l0, fresh_mt(1)), TDB_SUCCESS);
+    ASSERT_TRUE(tdb_epoch_active(&held->writers) > 0);
+
+    ASSERT_EQ(tidesdb_l0_apply_held(l0, held, 0, (const uint8_t *)HELD_KEY, HELD_KEY_SIZE,
+                                    (const uint8_t *)HELD_KEY, HELD_KEY_SIZE, -1, HELD_SEQ, 0),
+              TDB_SUCCESS);
+    ASSERT_EQ(tidesdb_l0_apply_range_tombstone_held(l0, held, 0, (const uint8_t *)"R", 2,
+                                                    (const uint8_t *)"S", 2, HELD_SEQ),
+              TDB_SUCCESS);
+    tidesdb_l0_release_held(held);
+    ASSERT_EQ(tdb_epoch_active(&held->writers), 0);
+
+    /* the sealed memtable is the one held, and taking it out of the queue takes the entry with it,
+     * so nothing reached the fresh active */
+    tidesdb_memtable_t *sealed = tidesdb_l0_dequeue_immutable(l0);
+    ASSERT_TRUE(sealed == held);
+    ASSERT_TRUE(tidesdb_memtable_has_range_tombstones(sealed));
+    uint8_t *out = NULL;
+    size_t out_size = 0;
+    int64_t ttl = 0;
+    uint8_t deleted = 0;
+    uint8_t pkey[TDB_CF_PREFIX_SIZE + HELD_KEY_SIZE];
+    tdb_build_prefixed_key(0, (const uint8_t *)HELD_KEY, HELD_KEY_SIZE, pkey);
+    ASSERT_EQ(skip_list_get(sealed->skip_list, pkey, sizeof(pkey), &out, &out_size, &ttl, &deleted),
+              0);
+    free(out);
+    out = NULL;
+    ASSERT_EQ(tidesdb_l0_get(l0, 0, (const uint8_t *)HELD_KEY, HELD_KEY_SIZE, &out, &out_size, &ttl,
+                             &deleted),
+              TDB_ERR_NOT_FOUND);
+
+    tidesdb_l0_reclaim(l0, sealed);
+    tidesdb_l0_destroy(l0);
+}
+
+/* an append that takes no hold leaves nothing pinned, and a failed one hands back no hold */
+void test_l0_wal_append_held_takes_no_hold_on_failure(void)
+{
+    tidesdb_l0_t *l0 = l0_in_memory(L0_BUFFER_SIZE);
+    ASSERT_TRUE(l0 != NULL);
+
+    uint8_t record[HELD_RECORD_SIZE];
+    memset(record, 'n', sizeof(record));
+    tidesdb_memtable_t *held = (tidesdb_memtable_t *)l0;
+    ASSERT_EQ(tidesdb_l0_wal_append_held(l0, record, 0, &held), TDB_ERR_INVALID_ARGS);
+    ASSERT_TRUE(held == NULL);
+    ASSERT_EQ(tidesdb_l0_wal_append_held(NULL, record, sizeof(record), &held),
+              TDB_ERR_INVALID_ARGS);
+    ASSERT_TRUE(held == NULL);
+
+    ASSERT_EQ(tidesdb_l0_wal_append_held(l0, record, sizeof(record), NULL), TDB_SUCCESS);
+    tidesdb_memtable_t *active = tidesdb_l0_set_active(l0, fresh_mt(1));
+    ASSERT_TRUE(active != NULL);
+    ASSERT_EQ(tdb_epoch_active(&active->writers), 0);
+    tidesdb_l0_release_held(NULL);
+
+    tidesdb_memtable_free(active);
+    tidesdb_l0_destroy(l0);
+}
+
 /* a NULL subsystem is rejected rather than dereferenced, so a caller on an error path may call it
  * blindly */
 void test_l0_sync_active_wal_null(void)
@@ -1334,6 +1417,8 @@ int main(int argc, char **argv)
     RUN_TEST(test_l0_wal_ack_on_stage_survives_close, tests_passed);
     RUN_TEST(test_l0_sync_active_wal, tests_passed);
     RUN_TEST(test_l0_sync_active_wal_null, tests_passed);
+    RUN_TEST(test_l0_held_apply_lands_where_its_record_went, tests_passed);
+    RUN_TEST(test_l0_wal_append_held_takes_no_hold_on_failure, tests_passed);
     RUN_TEST(test_l0_forgets_abandoned_sequences_once_their_memtables_retire, tests_passed);
     PRINT_TEST_RESULTS(tests_passed, tests_failed);
     return tests_failed > 0 ? 1 : 0;

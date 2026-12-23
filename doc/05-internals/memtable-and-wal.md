@@ -469,7 +469,7 @@ rather than applied, and surfaces through
 | --- | --- |
 | Enqueue before swapping the active slot | Otherwise a reader sees neither copy and reports a live key absent |
 | A pinned memtable keeps its log alive | Rotation does not drain the ring; a committer may still be waiting on that file |
-| A commit's entries land in the memtable its log record went to | That memtable's flush unlinks the record, so entries applied elsewhere survive neither a crash nor a clean close. `test_l0_held_apply_lands_where_its_record_went` |
+| A commit's entries land in the memtable its log record went to | That memtable's flush unlinks the record, so entries applied elsewhere survive neither a crash nor a clean close. `test_l0_held_apply_lands_where_its_record_went`, `test_engine_commit_survives_a_rotation_before_its_apply` |
 | A log is unlinked only after `flushed` | Until L1 has the data, the log is the only durable copy |
 | A log that will never be written to is unlinked, not just closed | An abandoned log is scanned, replayed and given a memtable on every subsequent open |
 | Logs are replayed in generation order | Ordering comes from the file name; nothing else records it |

@@ -262,8 +262,26 @@ jobs:
           # snappy is built from source for both arches in the next step (see
           # there for why), so MSYS2's prebuilt snappy package is not installed.
           # both arches build with ninja because msys2 dropped mingw-w64-i686-make
-          # from the mingw32 repo while it still ships ninja for both.
-          install: ${{ matrix.arch == 'x86' && 'git mingw-w64-i686-gcc mingw-w64-i686-cmake mingw-w64-i686-ninja mingw-w64-i686-pkgconf mingw-w64-i686-zstd mingw-w64-i686-lz4' || 'git mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf mingw-w64-x86_64-zstd mingw-w64-x86_64-lz4' }}
+          # from the mingw32 repo while it still ships ninja for both. lz4 is
+          # built from source for x86 only, as msys2 dropped mingw-w64-i686-lz4.
+          install: ${{ matrix.arch == 'x86' && 'git mingw-w64-i686-gcc mingw-w64-i686-cmake mingw-w64-i686-ninja mingw-w64-i686-pkgconf mingw-w64-i686-zstd' || 'git mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf mingw-w64-x86_64-zstd mingw-w64-x86_64-lz4' }}
+
+      - name: Build lz4 from source (MinGW x86)
+        if: matrix.compiler == 'mingw' && matrix.arch == 'x86'
+        shell: msys2 {0}
+        run: |
+          # msys2 no longer ships mingw-w64-i686-lz4, so build the shared library
+          # into the mingw32 prefix where the package used to put it. the cli is
+          # left out because only the library and headers are linked.
+          git clone --depth 1 --branch v1.10.0 https://github.com/lz4/lz4.git /tmp/lz4
+          cd /tmp/lz4
+          cmake -S build/cmake -B build -G Ninja \
+            -DCMAKE_INSTALL_PREFIX="$MINGW_PREFIX" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DLZ4_BUILD_CLI=OFF
+          cmake --build build
+          cmake --install build
 
       - name: Build snappy from source (MinGW)
         if: matrix.compiler == 'mingw'
@@ -663,8 +681,26 @@ jobs:
           # snappy is built from source for both arches in the next step (see
           # there for why), so MSYS2's prebuilt snappy package is not installed.
           # both arches build with ninja because msys2 dropped mingw-w64-i686-make
-          # from the mingw32 repo while it still ships ninja for both.
-          install: ${{ matrix.arch == 'x86' && 'git mingw-w64-i686-gcc mingw-w64-i686-cmake mingw-w64-i686-ninja mingw-w64-i686-pkgconf mingw-w64-i686-zstd mingw-w64-i686-lz4' || 'git mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf mingw-w64-x86_64-zstd mingw-w64-x86_64-lz4' }}
+          # from the mingw32 repo while it still ships ninja for both. lz4 is
+          # built from source for x86 only, as msys2 dropped mingw-w64-i686-lz4.
+          install: ${{ matrix.arch == 'x86' && 'git mingw-w64-i686-gcc mingw-w64-i686-cmake mingw-w64-i686-ninja mingw-w64-i686-pkgconf mingw-w64-i686-zstd' || 'git mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf mingw-w64-x86_64-zstd mingw-w64-x86_64-lz4' }}
+
+      - name: Build lz4 from source (MinGW x86)
+        if: matrix.compiler == 'mingw' && matrix.arch == 'x86'
+        shell: msys2 {0}
+        run: |
+          # msys2 no longer ships mingw-w64-i686-lz4, so build the shared library
+          # into the mingw32 prefix where the package used to put it. the cli is
+          # left out because only the library and headers are linked.
+          git clone --depth 1 --branch v1.10.0 https://github.com/lz4/lz4.git /tmp/lz4
+          cd /tmp/lz4
+          cmake -S build/cmake -B build -G Ninja \
+            -DCMAKE_INSTALL_PREFIX="$MINGW_PREFIX" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DLZ4_BUILD_CLI=OFF
+          cmake --build build
+          cmake --install build
 
       - name: Build snappy from source (MinGW)
         if: matrix.compiler == 'mingw'

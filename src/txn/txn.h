@@ -294,8 +294,13 @@ typedef struct
  * the durable side of commit, injected so the txn core stays decoupled from the L0 subsystem and
  * WAL. the engine supplies the concrete backend; tests supply a mock
  * @param backpressure admit a write to a column family, blocking or pacing as L0 fills; may be NULL
- * @param wal_append append the framed WAL batch and make it durable per the sync mode
- * @param apply apply the committed entries to L0 at their commit sequence
+ * @param wal_append append the framed WAL batch and make it durable per the sync mode. a record
+ *                   whose entries are applied after it passes a non-NULL held, which on success
+ *                   receives a hold on where the record went, to be passed to apply; any other
+ *                   record passes NULL and takes no hold
+ * @param apply apply the committed entries to L0 at their commit sequence, into the place held
+ *              names so they land where their record will replay them from, then release the
+ *              hold whether or not the apply succeeded; a NULL held applies wherever is current
  * @param abandon record that a sequence's batch was applied in part and then given up on, so the
  *                entries it left behind are hidden from reads and dropped by the flush rather than
  *                reaching L1; may be NULL for a backend with no such state
@@ -305,8 +310,8 @@ typedef struct
 typedef struct
 {
     int (*backpressure)(void *ctx, uint32_t cf_index);
-    int (*wal_append)(void *ctx, const uint8_t *batch, size_t size);
-    int (*apply)(void *ctx, const tidesdb_wal_entry_t *entries, int count);
+    int (*wal_append)(void *ctx, const uint8_t *batch, size_t size, void **held);
+    int (*apply)(void *ctx, void *held, const tidesdb_wal_entry_t *entries, int count);
     void (*abandon)(void *ctx, uint64_t seq);
     tdb_value_separator_t separator;
     void *ctx;

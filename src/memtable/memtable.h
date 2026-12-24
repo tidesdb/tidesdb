@@ -320,9 +320,9 @@ int tidesdb_l0_get_at_seq(tidesdb_l0_t *l0, uint32_t cf_index, const uint8_t *ke
 
 /**
  * tidesdb_l0_apply
- * make one committed write visible in the active memtable's skip_list without touching the WAL; the
- * commit's durable WAL batch was already appended by tidesdb_l0_wal_append_one. this is the apply
- * half of the transaction commit backend
+ * make one committed write visible in the active memtable's skip_list without touching the WAL,
+ * pinning that memtable for this call alone. a commit applies through tidesdb_l0_apply_held
+ * instead, so its entries land in the memtable its WAL record went to
  * @param l0 the subsystem
  * @param cf_index the column family's prefix index
  * @param key the caller's key bytes (unprefixed)
@@ -339,12 +339,34 @@ int tidesdb_l0_apply(tidesdb_l0_t *l0, uint32_t cf_index, const uint8_t *key, si
                      uint8_t flags);
 
 /**
+ * tidesdb_l0_apply_held
+ * tidesdb_l0_apply into the memtable a commit's WAL record went to, held since its append by
+ * tidesdb_l0_wal_append_held, so the entry lands in the generation whose log replays it even when a
+ * rotation came between the two. the hold is the caller's to release
+ * @param l0 the subsystem
+ * @param held the memtable the record was appended to, or NULL to pin the active one for this call
+ * @param cf_index the column family's prefix index
+ * @param key the caller's key bytes (unprefixed)
+ * @param key_size length of key
+ * @param value the value bytes, may be NULL only when flags marks a tombstone
+ * @param value_size length of value
+ * @param ttl absolute expiry time, or -1 for none
+ * @param seq the MVCC commit sequence for this write
+ * @param flags skip_list flags -- 0 for a live put, SKIP_LIST_FLAG_DELETED for a tombstone
+ * @return TDB_SUCCESS, TDB_ERR_BUSY if no memtable was held and the active slot could not be
+ * pinned, or a memory error
+ */
+int tidesdb_l0_apply_held(tidesdb_l0_t *l0, tidesdb_memtable_t *held, uint32_t cf_index,
+                          const uint8_t *key, size_t key_size, const uint8_t *value,
+                          size_t value_size, int64_t ttl, uint64_t seq, uint8_t flags);
+
+/**
  * tidesdb_l0_apply_range_tombstone
  * make one committed range delete visible in the active memtable, covering every key in [lo, hi)
  * in its column family from this sequence on. it is one entry however many keys it covers, and it
  * shadows keys already written as well as keys not written yet, so it is not the same thing as
- * deleting the keys that happen to be there. the apply half of a commit that deleted a range, the
- * WAL batch already appended by the backend
+ * deleting the keys that happen to be there. it pins the active memtable for this call alone; a
+ * commit that deleted a range applies through tidesdb_l0_apply_range_tombstone_held instead
  * @param l0 the subsystem
  * @param cf_index the column family's prefix index
  * @param lo the caller's inclusive lower bound (unprefixed), which must not be empty
@@ -359,6 +381,26 @@ int tidesdb_l0_apply(tidesdb_l0_t *l0, uint32_t cf_index, const uint8_t *key, si
 int tidesdb_l0_apply_range_tombstone(tidesdb_l0_t *l0, uint32_t cf_index, const uint8_t *lo,
                                      size_t lo_size, const uint8_t *hi, size_t hi_size,
                                      uint64_t seq);
+
+/**
+ * tidesdb_l0_apply_range_tombstone_held
+ * tidesdb_l0_apply_range_tombstone into the memtable a commit's WAL record went to, held since its
+ * append, for the same reason as tidesdb_l0_apply_held. the hold is the caller's to release
+ * @param l0 the subsystem
+ * @param held the memtable the record was appended to, or NULL to pin the active one for this call
+ * @param cf_index the column family's prefix index
+ * @param lo the caller's inclusive lower bound (unprefixed), which must not be empty
+ * @param lo_size length of lo, which must be greater than zero
+ * @param hi the caller's exclusive upper bound (unprefixed), or NULL with hi_size 0 to run to the
+ * end of the family
+ * @param hi_size length of hi, 0 for the end of the family
+ * @param seq the MVCC commit sequence for this delete
+ * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS, TDB_ERR_BUSY if no memtable was held and the active
+ * slot could not be pinned, or TDB_ERR_MEMORY
+ */
+int tidesdb_l0_apply_range_tombstone_held(tidesdb_l0_t *l0, tidesdb_memtable_t *held,
+                                          uint32_t cf_index, const uint8_t *lo, size_t lo_size,
+                                          const uint8_t *hi, size_t hi_size, uint64_t seq);
 
 /**
  * tidesdb_memtable_has_range_tombstones
@@ -444,8 +486,9 @@ void tidesdb_l0_set_vlog(tidesdb_l0_t *l0, vlog_t *vlog);
 /**
  * tidesdb_l0_apply_reference
  * make one committed write visible whose value was already appended to the shared value log, so
- * the memtable holds the id and the logical length rather than the bytes. the apply half of a
- * commit that separated the value, and otherwise identical to tidesdb_l0_apply
+ * the memtable holds the id and the logical length rather than the bytes, and otherwise identical
+ * to tidesdb_l0_apply; a commit that separated the value applies through
+ * tidesdb_l0_apply_reference_held instead
  * @param l0 the subsystem
  * @param cf_index the column family's prefix index
  * @param key the caller's key bytes (unprefixed)
@@ -462,6 +505,28 @@ void tidesdb_l0_set_vlog(tidesdb_l0_t *l0, vlog_t *vlog);
 int tidesdb_l0_apply_reference(tidesdb_l0_t *l0, uint32_t cf_index, const uint8_t *key,
                                size_t key_size, uint64_t vlog_id, size_t value_size, int64_t ttl,
                                uint64_t seq, uint8_t flags);
+
+/**
+ * tidesdb_l0_apply_reference_held
+ * tidesdb_l0_apply_reference into the memtable a commit's WAL record went to, held since its
+ * append, for the same reason as tidesdb_l0_apply_held. the hold is the caller's to release
+ * @param l0 the subsystem
+ * @param held the memtable the record was appended to, or NULL to pin the active one for this call
+ * @param cf_index the column family's prefix index
+ * @param key the caller's key bytes (unprefixed)
+ * @param key_size length of key
+ * @param vlog_id the value log entry holding the bytes, must be non-zero
+ * @param value_size the value's logical length
+ * @param ttl absolute expiry time, or -1 for none
+ * @param seq the MVCC commit sequence for this write
+ * @param flags skip_list flags; a tombstone references nothing, so SKIP_LIST_FLAG_DELETED is
+ * rejected
+ * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS, TDB_ERR_BUSY if no memtable was held and the active
+ * slot could not be pinned, or a memory error
+ */
+int tidesdb_l0_apply_reference_held(tidesdb_l0_t *l0, tidesdb_memtable_t *held, uint32_t cf_index,
+                                    const uint8_t *key, size_t key_size, uint64_t vlog_id,
+                                    size_t value_size, int64_t ttl, uint64_t seq, uint8_t flags);
 
 /**
  * tidesdb_l0_set_wal_ack_on_stage
@@ -504,6 +569,32 @@ int tidesdb_l0_sync_active_wal(tidesdb_l0_t *l0);
  * or TDB_ERR_IO on a write failure
  */
 int tidesdb_l0_wal_append_one(tidesdb_l0_t *l0, const uint8_t *batch, size_t size);
+
+/**
+ * tidesdb_l0_wal_append_held
+ * tidesdb_l0_wal_append_one for a record whose entries are applied after it, keeping the memtable
+ * the record went to write-pinned on success so the apply can land there. a rotation may seal that
+ * memtable before the apply, but its flush drains the pinned writers before reading the skip list
+ * and only then unlinks the log, so the entries reach either its sstable or, if the process dies
+ * first, the log that replays them. released with tidesdb_l0_release_held
+ * @param l0 the subsystem
+ * @param batch the framed batch bytes
+ * @param size the length of batch, must be positive
+ * @param held out -- the write-pinned memtable on success and NULL otherwise, or NULL to take no
+ * hold, which is tidesdb_l0_wal_append_one
+ * @return TDB_SUCCESS, TDB_ERR_BUSY if the active slot could not be pinned, TDB_ERR_INVALID_ARGS,
+ * or TDB_ERR_IO on a write failure
+ */
+int tidesdb_l0_wal_append_held(tidesdb_l0_t *l0, const uint8_t *batch, size_t size,
+                               tidesdb_memtable_t **held);
+
+/**
+ * tidesdb_l0_release_held
+ * drop the write pin tidesdb_l0_wal_append_held handed back, after the record's entries are
+ * applied or given up on. a flush of that memtable waits for this
+ * @param held the held memtable, or NULL for none
+ */
+void tidesdb_l0_release_held(tidesdb_memtable_t *held);
 
 /* ===== rotation, the immutable queue, and reclamation ===== */
 

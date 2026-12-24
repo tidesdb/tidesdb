@@ -90,32 +90,38 @@ static int l0_backend_backpressure(void *ctx, uint32_t cf_index)
     return tidesdb_l0_admit_write(actx->l0) == TDB_SUCCESS ? 0 : -1;
 }
 
-static int l0_backend_wal_append(void *ctx, const uint8_t *batch, size_t size)
+static int l0_backend_wal_append(void *ctx, const uint8_t *batch, size_t size, void **held)
 {
     tidesdb_l0_txn_ctx_t *actx = (tidesdb_l0_txn_ctx_t *)ctx;
     /* concurrent commits coalesce in the WAL's append ring, each staging and waiting for its own
      * record, rather than one of them appending for all the others while they wait on it */
-    return tidesdb_l0_wal_append_one(actx->l0, batch, size) == TDB_SUCCESS ? 0 : -1;
+    tidesdb_memtable_t *mt = NULL;
+    const int rc = tidesdb_l0_wal_append_held(actx->l0, batch, size, held ? &mt : NULL);
+    if (held) *held = mt;
+    return rc == TDB_SUCCESS ? 0 : -1;
 }
 
 /* apply one decoded entry, dispatching on what kind of write it holds -- a range delete covering
  * an interval, a value the commit separated into the value log, or the bytes carried inline. the
  * range delete is tested first because it also carries the tombstone bit, which is what lets a
  * reader that does not know the bit still see a valueless delete rather than a live put */
-static int l0_apply_one(tidesdb_l0_t *l0, const tidesdb_wal_entry_t *e, const int64_t ttl)
+static int l0_apply_one(tidesdb_l0_t *l0, tidesdb_memtable_t *held, const tidesdb_wal_entry_t *e,
+                        const int64_t ttl)
 {
     /* an interval delete's upper bound rides in the value field, and an empty one is open above */
     if (e->flags & TDB_WAL_ENTRY_RANGE_DELETE)
-        return tidesdb_l0_apply_range_tombstone(l0, e->cf_index, e->key, e->key_size, e->value,
-                                                e->value_size, e->seq);
+        return tidesdb_l0_apply_range_tombstone_held(l0, held, e->cf_index, e->key, e->key_size,
+                                                     e->value, e->value_size, e->seq);
     if (e->flags & TDB_WAL_ENTRY_VLOG_REF)
-        return tidesdb_l0_apply_reference(l0, e->cf_index, e->key, e->key_size, e->vlog_id,
-                                          e->value_size, ttl, e->seq, l0_adapter_flags(e->flags));
-    return tidesdb_l0_apply(l0, e->cf_index, e->key, e->key_size, e->value, e->value_size, ttl,
-                            e->seq, l0_adapter_flags(e->flags));
+        return tidesdb_l0_apply_reference_held(l0, held, e->cf_index, e->key, e->key_size,
+                                               e->vlog_id, e->value_size, ttl, e->seq,
+                                               l0_adapter_flags(e->flags));
+    return tidesdb_l0_apply_held(l0, held, e->cf_index, e->key, e->key_size, e->value,
+                                 e->value_size, ttl, e->seq, l0_adapter_flags(e->flags));
 }
 
-int tidesdb_l0_apply_entries(tidesdb_l0_t *l0, const tidesdb_wal_entry_t *entries, int count)
+int tidesdb_l0_apply_entries(tidesdb_l0_t *l0, tidesdb_memtable_t *held,
+                             const tidesdb_wal_entry_t *entries, int count)
 {
     if (!l0 || (count > 0 && !entries)) return TDB_ERR_INVALID_ARGS;
     for (int i = 0; i < count; i++)
@@ -127,14 +133,15 @@ int tidesdb_l0_apply_entries(tidesdb_l0_t *l0, const tidesdb_wal_entry_t *entrie
          * write batch whole with no commit marker to consult -- so the record's presence is the
          * commitment, and nothing this function does undoes it. an abandoned entry also stays in
          * the skip list where a later reader can see it. both failures are transient by
-         * construction, a lost race with rotation or momentary allocation pressure, so the entry is
-         * retried rather than abandoned. retrying resumes at the entry that failed, since the ones
-         * before it landed. only when every attempt fails does the caller cancel the batch, by
-         * appending an abort record naming its sequence and abandoning what landed */
+         * construction, momentary allocation pressure or, with no memtable held, a lost race with
+         * rotation, so the entry is retried rather than abandoned. retrying resumes at the entry
+         * that failed, since the ones before it landed. only when every attempt fails does the
+         * caller cancel the batch, by appending an abort record naming its sequence and abandoning
+         * what landed */
         int rc = TDB_SUCCESS;
         for (int attempt = 0; attempt < TDB_L0_APPLY_MAX_ATTEMPTS; attempt++)
         {
-            rc = l0_apply_one(l0, e, ttl);
+            rc = l0_apply_one(l0, held, e, ttl);
             if (rc == TDB_SUCCESS) break;
             /* only the transient causes are worth another attempt; a malformed entry fails the same
              * way every time and retrying it just delays the report */
@@ -165,10 +172,14 @@ static void l0_backend_abandon(void *ctx, uint64_t seq)
             (unsigned long long)seq);
 }
 
-static int l0_backend_apply(void *ctx, const tidesdb_wal_entry_t *entries, int count)
+static int l0_backend_apply(void *ctx, void *held, const tidesdb_wal_entry_t *entries, int count)
 {
     tidesdb_l0_txn_ctx_t *actx = (tidesdb_l0_txn_ctx_t *)ctx;
-    return tidesdb_l0_apply_entries(actx->l0, entries, count) == TDB_SUCCESS ? 0 : -1;
+    const int rc = tidesdb_l0_apply_entries(actx->l0, (tidesdb_memtable_t *)held, entries, count);
+    /* released after the last entry and before the caller waits on visibility, so the memtable's
+     * flush is held up only for the apply itself */
+    tidesdb_l0_release_held((tidesdb_memtable_t *)held);
+    return rc == TDB_SUCCESS ? 0 : -1;
 }
 
 /* the interval probe over L0, for a commit checking a prefix delete against what the memtables hold
@@ -366,7 +377,7 @@ static int l0_replay_two_phase(tidesdb_l0_t *l0, tidesdb_wal_cursor_t *wc, uint6
             }
             /* phase two carries its batch in the COMMIT record, so an entry whose value the
              * prepare separated arrives here as a reference like any other */
-            rc = l0_apply_one(l0, pe, ttl);
+            rc = l0_apply_one(l0, NULL, pe, ttl);
             if (pe->seq > *max_seq) *max_seq = pe->seq;
         }
 
@@ -449,7 +460,7 @@ static int l0_replay_block(tidesdb_l0_t *l0, uint64_t generation, const uint8_t 
             continue;
         }
         const int64_t ttl = (e.flags & TDB_WAL_ENTRY_HAS_TTL) ? e.ttl : -1;
-        const int rc = l0_apply_one(l0, &e, ttl);
+        const int rc = l0_apply_one(l0, NULL, &e, ttl);
         if (rc != TDB_SUCCESS) return rc;
         if (e.seq > *max_seq) *max_seq = e.seq;
     }

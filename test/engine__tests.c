@@ -2521,7 +2521,7 @@ void test_engine_backup_existing_empty_directory(void)
 typedef struct
 {
     tidesdb_t *db;
-    int (*apply)(void *ctx, const tidesdb_wal_entry_t *entries, int count);
+    int (*apply)(void *ctx, void *held, const tidesdb_wal_entry_t *entries, int count);
     pthread_t thread;
     int rc;
 } engine_backup_race_t;
@@ -2537,18 +2537,22 @@ static void *engine_backup_runner(void *arg)
 
 /* start the actual backup between the two entry writes of a single transaction. release the
  * second entry when backup gates writers (fixed) or rotates the half-applied batch (regression). */
-static int engine_backup_split_apply(void *ctx, const tidesdb_wal_entry_t *entries, int count)
+static int engine_backup_split_apply(void *ctx, void *held, const tidesdb_wal_entry_t *entries,
+                                     int count)
 {
     engine_backup_race_t *race = engine_backup_race;
     ASSERT_EQ(count, 2);
-    ASSERT_EQ(race->apply(ctx, entries, 1), 0);
+    /* the first entry goes into the commit's hold without releasing it, the way the real apply
+     * keeps it for the rest of the batch */
+    ASSERT_EQ(tidesdb_l0_apply_entries(race->db->l0, (tidesdb_memtable_t *)held, entries, 1),
+              TDB_SUCCESS);
     const uint64_t generation = atomic_load(&race->db->active_wal_gen);
     ASSERT_EQ(pthread_create(&race->thread, NULL, engine_backup_runner, race), 0);
     for (int tick = 0; tick < ENGINE_BACKUP_APPLY_WAIT_TICKS; tick++)
     {
         if (atomic_load(&race->db->clock->backup_bound) != 0 ||
             atomic_load(&race->db->active_wal_gen) != generation)
-            return race->apply(ctx, entries + 1, 1);
+            return race->apply(ctx, held, entries + 1, 1);
         usleep(ENGINE_BACKUP_APPLY_WAIT_US);
     }
     ASSERT_TRUE(0);
@@ -2607,6 +2611,130 @@ void test_engine_backup_keeps_a_delayed_sequence_across_rotation(void)
 void test_engine_backup_keeps_a_delayed_prepared_decision_across_rotation(void)
 {
     engine_test_backup_split_apply(1);
+}
+
+/* how the commit a forced rotation lands in front of is made */
+typedef enum
+{
+    ENGINE_ROTATE_PUT,
+    ENGINE_ROTATE_SEPARATED,
+    ENGINE_ROTATE_PREPARED,
+    ENGINE_ROTATE_RANGE_DELETE
+} engine_rotate_kind_t;
+
+typedef struct
+{
+    tidesdb_t *db;
+    int (*apply)(void *ctx, void *held, const tidesdb_wal_entry_t *entries, int count);
+    int rotations;
+} engine_rotate_race_t;
+
+static engine_rotate_race_t *engine_rotate_race;
+
+/* seal the memtable a commit's record went to after the append returns and before the entries are
+ * applied, the spot a rotation racing a commit lands in, then apply as the commit would */
+static int engine_rotate_before_apply(void *ctx, void *held, const tidesdb_wal_entry_t *entries,
+                                      int count)
+{
+    engine_rotate_race_t *race = engine_rotate_race;
+    ASSERT_EQ(engine_force_rotate(race->db), TDB_SUCCESS);
+    race->rotations++;
+    return race->apply(ctx, held, entries, count);
+}
+
+/* a commit whose apply comes after a rotation sealed the memtable its record went to survives a
+ * clean close. the sealed memtable's flush unlinks the log holding the record, and the close frees
+ * the active memtable without flushing it, so entries applied to the active one instead would be
+ * on no log and in no sstable, and the reopen would not find them */
+static void engine_test_rotate_before_apply(engine_rotate_kind_t kind)
+{
+    (void)remove_directory(ENGINE_TEST_DB_DIR);
+    char db_path[] = ENGINE_TEST_DB_DIR;
+    tidesdb_config_t cfg = engine_test_config(db_path);
+    cfg.value_separation_threshold = ENGINE_TEST_SEPARATION_THRESHOLD;
+    tidesdb_t *db = NULL;
+    ASSERT_EQ(tidesdb_open(&cfg, &db), TDB_SUCCESS);
+    tidesdb_column_family_config_t cc = tidesdb_default_column_family_config();
+    ASSERT_EQ(tidesdb_create_column_family(db, "kv", &cc), TDB_SUCCESS);
+    tidesdb_column_family_t *cf = tidesdb_get_column_family(db, "kv");
+    ASSERT_TRUE(cf != NULL);
+
+    /* something already in the active memtable, so the forced rotation has a memtable to seal */
+    tidesdb_txn_t *seed = NULL;
+    ASSERT_EQ(tidesdb_txn_begin(db, &seed), TDB_SUCCESS);
+    ASSERT_EQ(tidesdb_txn_put(seed, cf, (const uint8_t *)"doomed", 6, (const uint8_t *)"D", 1, -1),
+              TDB_SUCCESS);
+    ASSERT_EQ(tidesdb_txn_commit(seed), TDB_SUCCESS);
+    tidesdb_txn_free(seed);
+
+    uint8_t *big = malloc(ENGINE_TEST_SEPARATED_VALUE_SIZE);
+    ASSERT_TRUE(big != NULL);
+    memset(big, 'V', ENGINE_TEST_SEPARATED_VALUE_SIZE);
+
+    tidesdb_txn_t *txn = NULL;
+    ASSERT_EQ(tidesdb_txn_begin(db, &txn), TDB_SUCCESS);
+    if (kind == ENGINE_ROTATE_RANGE_DELETE)
+        ASSERT_EQ(
+            tidesdb_txn_delete_range(txn, cf, (const uint8_t *)"d", 1, (const uint8_t *)"e", 1),
+            TDB_SUCCESS);
+    else if (kind == ENGINE_ROTATE_SEPARATED)
+        ASSERT_EQ(tidesdb_txn_put(txn, cf, (const uint8_t *)"target", 6, big,
+                                  ENGINE_TEST_SEPARATED_VALUE_SIZE, -1),
+                  TDB_SUCCESS);
+    else
+        ASSERT_EQ(
+            tidesdb_txn_put(txn, cf, (const uint8_t *)"target", 6, (const uint8_t *)"T", 1, -1),
+            TDB_SUCCESS);
+    if (kind == ENGINE_ROTATE_PREPARED)
+    {
+        const uint8_t xid[] = "rotate";
+        ASSERT_EQ(tidesdb_txn_prepare(txn, xid, sizeof(xid) - 1), TDB_SUCCESS);
+    }
+
+    engine_rotate_race_t race = {.db = db, .apply = db->backend.apply, .rotations = 0};
+    engine_rotate_race = &race;
+    db->backend.apply = engine_rotate_before_apply;
+    ASSERT_EQ(
+        kind == ENGINE_ROTATE_PREPARED ? tidesdb_txn_commit_prepared(txn) : tidesdb_txn_commit(txn),
+        TDB_SUCCESS);
+    db->backend.apply = race.apply;
+    engine_rotate_race = NULL;
+    ASSERT_EQ(race.rotations, 1);
+    tidesdb_txn_free(txn);
+    ASSERT_EQ(tidesdb_close(db), TDB_SUCCESS);
+
+    ASSERT_EQ(tidesdb_open(&cfg, &db), TDB_SUCCESS);
+    cf = tidesdb_get_column_family(db, "kv");
+    ASSERT_TRUE(cf != NULL);
+    if (kind == ENGINE_ROTATE_RANGE_DELETE)
+        engine_assert_committed(db, cf, "doomed", NULL);
+    else if (kind == ENGINE_ROTATE_SEPARATED)
+        engine_assert_present_with_len(db, cf, "target", ENGINE_TEST_SEPARATED_VALUE_SIZE);
+    else
+        engine_assert_committed(db, cf, "target", "T");
+    ASSERT_EQ(tidesdb_close(db), TDB_SUCCESS);
+    free(big);
+    (void)remove_directory(ENGINE_TEST_DB_DIR);
+}
+
+void test_engine_commit_survives_a_rotation_before_its_apply(void)
+{
+    engine_test_rotate_before_apply(ENGINE_ROTATE_PUT);
+}
+
+void test_engine_separated_value_survives_a_rotation_before_its_apply(void)
+{
+    engine_test_rotate_before_apply(ENGINE_ROTATE_SEPARATED);
+}
+
+void test_engine_prepared_commit_survives_a_rotation_before_its_apply(void)
+{
+    engine_test_rotate_before_apply(ENGINE_ROTATE_PREPARED);
+}
+
+void test_engine_range_delete_survives_a_rotation_before_its_apply(void)
+{
+    engine_test_rotate_before_apply(ENGINE_ROTATE_RANGE_DELETE);
 }
 
 /* rejecting a backup into the live directory preserves the source across a reopen */
@@ -8036,6 +8164,10 @@ int main(int argc, char **argv)
     RUN_TEST(test_engine_backup_existing_empty_directory, tests_passed);
     RUN_TEST(test_engine_backup_keeps_a_delayed_sequence_across_rotation, tests_passed);
     RUN_TEST(test_engine_backup_keeps_a_delayed_prepared_decision_across_rotation, tests_passed);
+    RUN_TEST(test_engine_commit_survives_a_rotation_before_its_apply, tests_passed);
+    RUN_TEST(test_engine_separated_value_survives_a_rotation_before_its_apply, tests_passed);
+    RUN_TEST(test_engine_prepared_commit_survives_a_rotation_before_its_apply, tests_passed);
+    RUN_TEST(test_engine_range_delete_survives_a_rotation_before_its_apply, tests_passed);
     RUN_TEST(test_engine_backup_rejects_nonempty_directory, tests_passed);
     RUN_TEST(test_engine_backup_rejects_source_directory, tests_passed);
     RUN_TEST(test_engine_list_column_families, tests_passed);

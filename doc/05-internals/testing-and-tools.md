@@ -193,8 +193,18 @@ one the engine invented. To make such refusals likely rather than rare, a worker
 commits a batch of hundreds of keys from a key space of its own in one go, the shape of a bulk
 load, so two such commits in flight at once carry write sets wide enough that a table of hashed
 slots refused most of them, and deletes prefixes inside its own slice, which holds an interval the
-same way. Every such commit must succeed. This is the check that would have caught a hashed slot
-refusing commits of disjoint keys, which a benchmark can only report as a higher retry rate.
+same way. Every such commit must succeed, and so must the ones a worker now and then sends through
+prepare and phase two. This is the check that would have caught a hashed slot refusing commits of
+disjoint keys, which a benchmark can only report as a higher retry rate.
+
+After the workers join, the committed set is checked once in the open database and again after a
+clean close and a reopen. A commit whose entries reached a memtable whose log never had them reads
+back fine until the close, and only the reopen shows it gone. One iteration in sixteen runs under a
+synced mode, where a commit waits on a write between its append and its apply, which is the window
+a rotation has to land in to split the two; the rest stay unsynced to keep the iterations cheap.
+The harness hits that split only rarely, so the deterministic guard for it is the engine tests that
+force a rotation into the window, `test_engine_commit_survives_a_rotation_before_its_apply` and its
+siblings.
 
 ### `fuzz_decode` — untrusted input
 

@@ -58,9 +58,9 @@ void tidesdb_l0_source(tidesdb_l0_txn_ctx_t *ctx, tidesdb_source_t *out);
 
 /**
  * tidesdb_l0_backend
- * fill a commit backend that durably appends each commit's WAL batch and then applies its entries
- * to L0 at the commit sequence. the backpressure hook is left unset until the flush path can pace
- * writers on the unflushed backlog
+ * fill a commit backend that paces writers on the unflushed backlog, durably appends each commit's
+ * WAL batch, and then applies its entries at the commit sequence into the memtable that batch went
+ * to
  * @param ctx the shared adapter context, borrowed by the backend
  * @param out the backend to fill
  */
@@ -68,16 +68,18 @@ void tidesdb_l0_backend(tidesdb_l0_txn_ctx_t *ctx, tdb_txn_backend_t *out);
 
 /**
  * tidesdb_l0_apply_entries
- * make a decoded WAL batch visible in the active memtable at each entry's own commit sequence,
- * without touching the WAL. this is the apply half of a commit, shared by the live commit backend
- * and by recovery settling a prepared batch the log went on to commit
+ * make a decoded WAL batch visible at each entry's own commit sequence, without touching the WAL,
+ * in the memtable its record was appended to. this is the apply half of a commit
  * @param l0 the shared L0 subsystem
+ * @param held the memtable the batch's record went to, held since its append, or NULL to apply each
+ *             entry to whichever memtable is active; the hold stays the caller's to release
  * @param entries the decoded entries to apply
  * @param count number of entries, 0 applying nothing
- * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS, TDB_ERR_BUSY if the active slot could not be pinned,
- *         or a memory error
+ * @return TDB_SUCCESS, TDB_ERR_INVALID_ARGS, TDB_ERR_BUSY if no memtable was held and the active
+ *         slot could not be pinned, or a memory error
  */
-int tidesdb_l0_apply_entries(tidesdb_l0_t *l0, const tidesdb_wal_entry_t *entries, int count);
+int tidesdb_l0_apply_entries(tidesdb_l0_t *l0, tidesdb_memtable_t *held,
+                             const tidesdb_wal_entry_t *entries, int count);
 
 /**
  * tidesdb_l0_aborted_set_t

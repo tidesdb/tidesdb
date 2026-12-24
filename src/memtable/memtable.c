@@ -384,15 +384,17 @@ static void l0_protect_reference(tidesdb_l0_t *l0, tidesdb_memtable_t *mt, uint6
         vlog_build_lower(l0->vlog, token, segment);
 }
 
-/* the shared body behind both applies -- pin the active memtable, prefix the key, put, and count a
- * newly distinct key. put_entry decides whether the version holds the bytes or an id */
-static int l0_apply_entry(tidesdb_l0_t *l0, uint32_t cf_index, const uint8_t *key, size_t key_size,
-                          const uint8_t *value, size_t value_size, uint64_t vlog_id, int64_t ttl,
-                          uint64_t seq, uint8_t flags)
+/* the shared body behind both applies -- prefix the key, put, and count a newly distinct key, into
+ * the memtable the caller holds or, with none held, the active one pinned for this call alone.
+ * put_entry decides whether the version holds the bytes or an id */
+static int l0_apply_entry(tidesdb_l0_t *l0, tidesdb_memtable_t *held, uint32_t cf_index,
+                          const uint8_t *key, size_t key_size, const uint8_t *value,
+                          size_t value_size, uint64_t vlog_id, int64_t ttl, uint64_t seq,
+                          uint8_t flags)
 {
     if (!l0 || !key) return TDB_ERR_INVALID_ARGS;
 
-    tidesdb_memtable_t *mt = l0_pin_active_write(l0);
+    tidesdb_memtable_t *mt = held ? held : l0_pin_active_write(l0);
     if (!mt) return TDB_ERR_BUSY;
 
     const size_t pkey_size = TDB_CF_PREFIX_SIZE + key_size;
@@ -400,7 +402,7 @@ static int l0_apply_entry(tidesdb_l0_t *l0, uint32_t cf_index, const uint8_t *ke
     uint8_t *pkey = pkey_size <= sizeof(stack_key) ? stack_key : malloc(pkey_size);
     if (!pkey)
     {
-        l0_unpin_write(mt);
+        if (!held) l0_unpin_write(mt);
         return TDB_ERR_MEMORY;
     }
     tdb_build_prefixed_key(cf_index, key, key_size, pkey);
@@ -425,7 +427,7 @@ static int l0_apply_entry(tidesdb_l0_t *l0, uint32_t cf_index, const uint8_t *ke
     if (rc == TDB_SUCCESS) l0_note_seq(mt, seq);
 
     if (pkey != stack_key) free(pkey);
-    l0_unpin_write(mt);
+    if (!held) l0_unpin_write(mt);
     return rc;
 }
 
@@ -433,7 +435,14 @@ int tidesdb_l0_apply(tidesdb_l0_t *l0, uint32_t cf_index, const uint8_t *key, si
                      const uint8_t *value, size_t value_size, int64_t ttl, uint64_t seq,
                      uint8_t flags)
 {
-    return l0_apply_entry(l0, cf_index, key, key_size, value, value_size, 0, ttl, seq, flags);
+    return l0_apply_entry(l0, NULL, cf_index, key, key_size, value, value_size, 0, ttl, seq, flags);
+}
+
+int tidesdb_l0_apply_held(tidesdb_l0_t *l0, tidesdb_memtable_t *held, uint32_t cf_index,
+                          const uint8_t *key, size_t key_size, const uint8_t *value,
+                          size_t value_size, int64_t ttl, uint64_t seq, uint8_t flags)
+{
+    return l0_apply_entry(l0, held, cf_index, key, key_size, value, value_size, 0, ttl, seq, flags);
 }
 
 int tidesdb_l0_apply_reference(tidesdb_l0_t *l0, uint32_t cf_index, const uint8_t *key,
@@ -441,8 +450,19 @@ int tidesdb_l0_apply_reference(tidesdb_l0_t *l0, uint32_t cf_index, const uint8_
                                const size_t value_size, const int64_t ttl, const uint64_t seq,
                                const uint8_t flags)
 {
+    return tidesdb_l0_apply_reference_held(l0, NULL, cf_index, key, key_size, vlog_id, value_size,
+                                           ttl, seq, flags);
+}
+
+int tidesdb_l0_apply_reference_held(tidesdb_l0_t *l0, tidesdb_memtable_t *held,
+                                    const uint32_t cf_index, const uint8_t *key,
+                                    const size_t key_size, const uint64_t vlog_id,
+                                    const size_t value_size, const int64_t ttl, const uint64_t seq,
+                                    const uint8_t flags)
+{
     if (vlog_id == 0 || (flags & SKIP_LIST_FLAG_DELETED)) return TDB_ERR_INVALID_ARGS;
-    return l0_apply_entry(l0, cf_index, key, key_size, NULL, value_size, vlog_id, ttl, seq, flags);
+    return l0_apply_entry(l0, held, cf_index, key, key_size, NULL, value_size, vlog_id, ttl, seq,
+                          flags);
 }
 
 /* what this memtable's range tombstones cost, read under the same lock a writer takes so the walk
@@ -461,10 +481,18 @@ int tidesdb_l0_apply_range_tombstone(tidesdb_l0_t *l0, const uint32_t cf_index, 
                                      const size_t lo_size, const uint8_t *hi, const size_t hi_size,
                                      const uint64_t seq)
 {
+    return tidesdb_l0_apply_range_tombstone_held(l0, NULL, cf_index, lo, lo_size, hi, hi_size, seq);
+}
+
+int tidesdb_l0_apply_range_tombstone_held(tidesdb_l0_t *l0, tidesdb_memtable_t *held,
+                                          const uint32_t cf_index, const uint8_t *lo,
+                                          const size_t lo_size, const uint8_t *hi,
+                                          const size_t hi_size, const uint64_t seq)
+{
     if (!l0 || !lo || lo_size == 0) return TDB_ERR_INVALID_ARGS;
     if (hi_size > 0 && !hi) return TDB_ERR_INVALID_ARGS;
 
-    tidesdb_memtable_t *mt = l0_pin_active_write(l0);
+    tidesdb_memtable_t *mt = held ? held : l0_pin_active_write(l0);
     if (!mt) return TDB_ERR_BUSY;
 
     /* the interval is stored over the prefixed keyspace the skip list is already sorted in, so one
@@ -481,7 +509,7 @@ int tidesdb_l0_apply_range_tombstone(tidesdb_l0_t *l0, const uint32_t cf_index, 
     {
         if (plo && plo != stack_lo) free(plo);
         if (phi && phi != stack_hi) free(phi);
-        l0_unpin_write(mt);
+        if (!held) l0_unpin_write(mt);
         return TDB_ERR_MEMORY;
     }
     tdb_build_prefixed_key(cf_index, lo, lo_size, plo);
@@ -515,7 +543,7 @@ int tidesdb_l0_apply_range_tombstone(tidesdb_l0_t *l0, const uint32_t cf_index, 
 
     if (plo != stack_lo) free(plo);
     if (phi != stack_hi) free(phi);
-    l0_unpin_write(mt);
+    if (!held) l0_unpin_write(mt);
     return rc;
 }
 
@@ -593,6 +621,13 @@ int tidesdb_l0_sync_active_wal(tidesdb_l0_t *l0)
 
 int tidesdb_l0_wal_append_one(tidesdb_l0_t *l0, const uint8_t *batch, size_t size)
 {
+    return tidesdb_l0_wal_append_held(l0, batch, size, NULL);
+}
+
+int tidesdb_l0_wal_append_held(tidesdb_l0_t *l0, const uint8_t *batch, size_t size,
+                               tidesdb_memtable_t **held)
+{
+    if (held) *held = NULL;
     if (!l0 || !batch || size == 0) return TDB_ERR_INVALID_ARGS;
 
     tidesdb_memtable_t *mt = l0_pin_active_write(l0);
@@ -634,8 +669,22 @@ int tidesdb_l0_wal_append_one(tidesdb_l0_t *l0, const uint8_t *batch, size_t siz
                 memory_order_relaxed);
     }
 
+    /* a record whose entries are applied after it stays pinned to this memtable until they are. its
+     * flush drains the pinned writers before reading the skip list and then unlinks this WAL, so an
+     * entry applied to whatever memtable is active by then would be in neither the flushed sstable
+     * nor the log that replays it */
+    if (rc == TDB_SUCCESS && held)
+    {
+        *held = mt;
+        return rc;
+    }
     l0_unpin_write(mt);
     return rc;
+}
+
+void tidesdb_l0_release_held(tidesdb_memtable_t *held)
+{
+    if (held) l0_unpin_write(held);
 }
 
 /* the generation of the memtable active now, the youngest that can hold an abandoned batch's

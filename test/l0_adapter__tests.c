@@ -105,7 +105,7 @@ void test_backend_wal_append_and_apply(void)
     /* a raw framed batch appends one durable WAL record */
     const int before = block_manager_count_blocks(wal);
     const uint8_t batch[] = {1, 2, 3, 4, 5, 6, 7, 8};
-    ASSERT_EQ(be.wal_append(be.ctx, batch, sizeof(batch)), 0);
+    ASSERT_EQ(be.wal_append(be.ctx, batch, sizeof(batch), NULL), 0);
     ASSERT_EQ(block_manager_count_blocks(wal), before + 1);
 
     /* apply makes an entry visible through the source */
@@ -117,7 +117,7 @@ void test_backend_wal_append_and_apply(void)
     entry.key_size = 8;
     entry.value = (const uint8_t *)"val";
     entry.value_size = 4;
-    ASSERT_EQ(be.apply(be.ctx, &entry, 1), 0);
+    ASSERT_EQ(be.apply(be.ctx, NULL, &entry, 1), 0);
 
     tidesdb_source_version_t out;
     memset(&out, 0, sizeof(out));
@@ -173,7 +173,7 @@ void test_partial_apply_entries_are_hidden(void)
     batch[1] = batch[0];
     batch[1].key = NULL;
 
-    ASSERT_TRUE(be.apply(be.ctx, batch, 2) != 0); /* the batch as a whole failed */
+    ASSERT_TRUE(be.apply(be.ctx, NULL, batch, 2) != 0); /* the batch as a whole failed */
 
     /* the first entry did land -- nothing removes it from the skip list */
     tidesdb_source_version_t out;
@@ -309,9 +309,13 @@ void test_concurrent_commits(void)
  * through the same loop */
 static tdb_txn_backend_t adp_real_backend;
 
-static int adp_apply_failing_after_first(void *ctx, const tidesdb_wal_entry_t *entries, int count)
+static int adp_apply_failing_after_first(void *ctx, void *held, const tidesdb_wal_entry_t *entries,
+                                         int count)
 {
-    if (count > 1) (void)adp_real_backend.apply(ctx, entries, 1);
+    tidesdb_l0_txn_ctx_t *actx = (tidesdb_l0_txn_ctx_t *)ctx;
+    /* the first entry is meant to land and the batch to fail whatever it returned */
+    if (count > 1) (void)tidesdb_l0_apply_entries(actx->l0, (tidesdb_memtable_t *)held, entries, 1);
+    tidesdb_l0_release_held((tidesdb_memtable_t *)held);
     return -1;
 }
 
@@ -761,7 +765,7 @@ void test_wal_replay_stages_a_prepares_read_keys(void)
     ASSERT_EQ(tidesdb_wal_batch_encode(TDB_WAL_KIND_PREPARE_READS, orphan_xid,
                                        sizeof(orphan_xid) - 1, &orphan, 1, buf, size),
               size);
-    ASSERT_EQ(bea.wal_append(bea.ctx, buf, size), 0);
+    ASSERT_EQ(bea.wal_append(bea.ctx, buf, size, NULL), 0);
     free(buf);
 
     tdb_txn_free(t);
@@ -824,7 +828,7 @@ void test_wal_replay_refuses_a_record_kind_it_does_not_know(void)
     uint8_t *buf = malloc(size);
     ASSERT_TRUE(buf != NULL);
     ASSERT_EQ(tidesdb_wal_batch_encode(unknown, xid, sizeof(xid) - 1, NULL, 0, buf, size), size);
-    ASSERT_EQ(bea.wal_append(bea.ctx, buf, size), 0);
+    ASSERT_EQ(bea.wal_append(bea.ctx, buf, size, NULL), 0);
     free(buf);
     tidesdb_l0_destroy(l0a);
     block_manager_close(wal1);

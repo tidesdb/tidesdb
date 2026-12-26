@@ -212,6 +212,15 @@ Only now does the batch enter the memtable, at the commit sequence drawn in stag
 The order is the point. The log has the batch before memory does, so a crash between the two
 recovers it. The reverse order would make the write visible before it was recoverable.
 
+The memtable it enters is the one whose log took the record, not whichever is active by now. The
+append hands that memtable back still pinned and the apply lands every entry there, sealed or not,
+before releasing it. A rotation can fall between the append and the apply, and the sealed
+memtable's flush unlinks its log once its sstables are installed. An entry applied to the next
+memtable would then be in neither, held only in memory by a memtable whose log never had it, and
+lost to a crash or to a clean close, which frees the active memtable without flushing it. The
+flush waits for the memtable's pinned writers before it reads a key, so holding the pin is what
+puts the entries in its sstables.
+
 If the apply fails, the batch is already durable, and replay treats a write batch's presence as
 its commitment — so left alone the transaction would come back whole on the next open, after its
 caller was told it failed. Three things happen instead, in this order:
@@ -264,7 +273,7 @@ sealed one, and reads a key that exists as absent.
 
 Rotation does **not** wait for the sealed memtable to be written out, and does not drain its
 log's staging ring. The sealed memtable keeps its log alive, which is why a committer waiting
-on that log must hold a pin on the memtable across the wait.
+on that log must hold a pin on the memtable across the wait, and on through its apply.
 
 ## Stage 11 — Flush
 

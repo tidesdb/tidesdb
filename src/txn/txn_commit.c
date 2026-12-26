@@ -611,10 +611,13 @@ static int txn_pace_families(const tdb_txn_backend_t *backend, const tidesdb_wal
  * @param xid_size length of xid
  * @param entries the encoded write set
  * @param count the number of entries
+ * @param held receives the backend's hold on where the record went when the entries are applied
+ *             next, or NULL to take none
  * @return TDB_SUCCESS, TDB_ERR_MEMORY, or TDB_ERR_IO when the append failed
  */
 static int txn_append_batch(const tdb_txn_backend_t *backend, uint8_t kind, const uint8_t *xid,
-                            size_t xid_size, const tidesdb_wal_entry_t *entries, int count)
+                            size_t xid_size, const tidesdb_wal_entry_t *entries, int count,
+                            void **held)
 {
     const size_t size = tidesdb_wal_batch_size(kind, xid, xid_size, entries, (size_t)count);
     uint8_t *buf = malloc(size);
@@ -628,7 +631,8 @@ static int txn_append_batch(const tdb_txn_backend_t *backend, uint8_t kind, cons
         free(buf);
         return TDB_ERR_INVALID_ARGS;
     }
-    const int rc = backend->wal_append(backend->ctx, buf, size) != 0 ? TDB_ERR_IO : TDB_SUCCESS;
+    const int rc =
+        backend->wal_append(backend->ctx, buf, size, held) != 0 ? TDB_ERR_IO : TDB_SUCCESS;
     free(buf);
     return rc;
 }
@@ -684,7 +688,7 @@ static int txn_append_reads(const tdb_txn_backend_t *backend, const tdb_txn_t *t
         count++;
     }
     const int rc =
-        txn_append_batch(backend, TDB_WAL_KIND_PREPARE_READS, xid, xid_size, keys, count);
+        txn_append_batch(backend, TDB_WAL_KIND_PREPARE_READS, xid, xid_size, keys, count, NULL);
     free(keys);
     return rc;
 }
@@ -696,7 +700,8 @@ static void txn_append_abort(const tdb_txn_backend_t *backend, uint64_t seq)
 {
     uint8_t enc[TDB_WAL_ABORT_SEQ_SIZE];
     tdb_encode_be64(seq, enc);
-    if (txn_append_batch(backend, TDB_WAL_KIND_ABORT_SEQ, enc, sizeof(enc), NULL, 0) != TDB_SUCCESS)
+    if (txn_append_batch(backend, TDB_WAL_KIND_ABORT_SEQ, enc, sizeof(enc), NULL, 0, NULL) !=
+        TDB_SUCCESS)
         TDB_DEBUG_LOG(TDB_LOG_ERROR,
                       "could not record the abort of durable batch seq %llu, it will replay",
                       (unsigned long long)seq);
@@ -712,11 +717,12 @@ static void txn_append_abort(const tdb_txn_backend_t *backend, uint64_t seq)
 int txn_write_phase(tdb_txn_t *txn, const tdb_txn_backend_t *backend,
                     const tidesdb_source_t *sources, int num_sources, uint8_t kind,
                     const uint8_t *xid, size_t xid_size, tidesdb_wal_entry_t **out_entries,
-                    int *out_count, uint64_t *out_seq)
+                    int *out_count, uint64_t *out_seq, void **out_held)
 {
     *out_entries = NULL;
     *out_count = 0;
     *out_seq = 0;
+    if (out_held) *out_held = NULL;
 
     int count = 0;
     tidesdb_wal_entry_t *entries = txn_build_entries(txn->writeset, 0, &count);
@@ -778,7 +784,8 @@ int txn_write_phase(tdb_txn_t *txn, const tdb_txn_backend_t *backend,
         rc = txn_append_reads(backend, txn, xid, xid_size, seq);
 
     /* encode and durably append the WAL record */
-    if (rc == TDB_SUCCESS) rc = txn_append_batch(backend, kind, xid, xid_size, entries, count);
+    if (rc == TDB_SUCCESS)
+        rc = txn_append_batch(backend, kind, xid, xid_size, entries, count, out_held);
 
     if (rc != TDB_SUCCESS)
     {
@@ -816,12 +823,14 @@ int tdb_txn_commit(tdb_txn_t *txn, const tdb_txn_backend_t *backend,
     tidesdb_wal_entry_t *entries = NULL;
     int count = 0;
     uint64_t seq = 0;
+    void *held = NULL;
     const int rc = txn_write_phase(txn, backend, sources, num_sources, TDB_WAL_KIND_WRITE_BATCH,
-                                   NULL, 0, &entries, &count, &seq);
+                                   NULL, 0, &entries, &count, &seq, &held);
     if (rc != TDB_SUCCESS) return rc; /* already aborted and left the registry */
 
-    /* apply to L0 at the commit sequence, then mark committed and visible */
-    if (backend->apply(backend->ctx, entries, count) != 0)
+    /* apply to L0 at the commit sequence where the record went, then mark committed and visible.
+     * the apply releases the hold either way */
+    if (backend->apply(backend->ctx, held, entries, count) != 0)
     {
         /* the batch is already durable, and replay treats a write batch's presence as its
          * commitment -- so without a record saying otherwise this transaction would come back whole

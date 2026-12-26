@@ -34,7 +34,15 @@
  * -- a refusal the engine invented. a wide batch puts hundreds of keys from a key space of the
  * worker's own and commits them at once, the shape of a bulk load, so two such commits in flight
  * together carry enough keys that a table of hashed slots refused most of them; a prefix delete
- * inside a worker's own slice holds an interval the same way. both must always commit */
+ * inside a worker's own slice holds an interval the same way. both must always commit, and so must
+ * the commits that go through prepare and phase two.
+ *
+ * the committed set is checked a second time after a clean close and a reopen. a commit applied to
+ * a different memtable than the one whose log took its record reads back fine until then, and only
+ * the reopen shows that its entries reached neither an sstable nor a log. now and then an
+ * iteration runs under a mode that waits for the record to reach the file or the device, since
+ * those hold a commit between its append and its apply for longest, and that is the window a
+ * rotation has to land in. they cost a write wait per commit, so most iterations stay unsynced */
 
 #define FC_WORKERS        4    /* worker threads, one disjoint key prefix each; at most 26 */
 #define FC_OPS_PER_WORKER 6000 /* operations each worker runs per iteration */
@@ -67,6 +75,13 @@
 #define FC_STANDALONE_ITERS     30
 #define FC_BUSY_RETRIES         1000 /* a busy fd reservation is retryable, never a definitive result */
 
+/* one commit in this many goes through prepare and phase two, whose COMMIT record carries the
+ * batch and is applied after it like a write batch */
+#define FC_PREPARE_ONE_IN 8
+#define FC_XID_MAX        32
+/* one iteration in this many runs under a synced mode, each of whose commits waits on a write */
+#define FC_SYNCED_ONE_IN 16
+
 #define FC_CHECK(cond, ...)                                                                \
     do                                                                                     \
     {                                                                                      \
@@ -98,7 +113,8 @@ typedef struct
     int id;
     int nops;
     tidesdb_isolation_level_t
-        isolation; /* every transaction this worker opens runs at this level */
+        isolation;     /* every transaction this worker opens runs at this level */
+    uint64_t prepared; /* prepares so far, which keeps every xid this worker records distinct */
 } fc_worker_t;
 
 /* the isolation levels the workers cycle through by id. three of the default four reserve their
@@ -108,6 +124,18 @@ static const tidesdb_isolation_level_t fc_isolations[] = {
     TDB_ISOLATION_SNAPSHOT, TDB_ISOLATION_SERIALIZABLE, TDB_ISOLATION_SNAPSHOT,
     TDB_ISOLATION_READ_COMMITTED};
 #define FC_ISOLATION_COUNT ((int)(sizeof(fc_isolations) / sizeof(fc_isolations[0])))
+
+/* the synced modes an iteration may run under, one stopping a commit's log append at the file and
+ * the other at the device, against the unsynced default that stops it at the staging ring */
+static const tidesdb_sync_mode_t fc_synced_modes[] = {TDB_SYNC_INTERVAL, TDB_SYNC_FULL};
+#define FC_SYNCED_MODE_COUNT ((uint64_t)(sizeof(fc_synced_modes) / sizeof(fc_synced_modes[0])))
+
+/* the sync mode one iteration runs under, drawn from its seed so a failing seed reruns the same */
+static tidesdb_sync_mode_t fc_sync_mode(uint64_t seed)
+{
+    if (seed % FC_SYNCED_ONE_IN != 0) return TDB_SYNC_NONE;
+    return fc_synced_modes[(seed / FC_SYNCED_ONE_IN) % FC_SYNCED_MODE_COUNT];
+}
 
 static uint64_t fc_rng(uint64_t *state)
 {
@@ -367,10 +395,28 @@ static void fc_begin(fc_worker_t *w, tidesdb_txn_t **txn)
     fuzz_model_txn_begin(w->model);
 }
 
-/* commit the worker's transaction in the engine and the model. no worker shares a key with another,
- * so a conflict here has no writer behind it and is a fault whatever the isolation level */
+/* commit the worker's transaction in the engine and the model, now and then through prepare and
+ * phase two. no worker shares a key with another, so a conflict here has no writer behind it and is
+ * a fault whatever the isolation level */
 static void fc_commit(fc_worker_t *w, tidesdb_txn_t **txn)
 {
+    if (fc_rng(&w->rng) % FC_PREPARE_ONE_IN == 0)
+    {
+        char xid[FC_XID_MAX];
+        const int xid_len =
+            snprintf(xid, sizeof(xid), "w%d-%llu", w->id, (unsigned long long)w->prepared++);
+        FC_CHECK(xid_len > 0 && (size_t)xid_len < sizeof(xid), "xid w%d", w->id);
+        int rc = tidesdb_txn_prepare(*txn, (const uint8_t *)xid, (size_t)xid_len);
+        FC_CHECK(rc == TDB_SUCCESS, "prepare w%d isolation %d rc %d, disjoint keys never conflict",
+                 w->id, (int)w->isolation, rc);
+        rc = tidesdb_txn_commit_prepared(*txn);
+        FC_CHECK(rc == TDB_SUCCESS, "commit prepared w%d isolation %d rc %d", w->id,
+                 (int)w->isolation, rc);
+        fuzz_model_txn_commit(w->model);
+        tidesdb_txn_free(*txn);
+        *txn = NULL;
+        return;
+    }
     const int rc = tidesdb_txn_commit(*txn);
     FC_CHECK(rc == TDB_SUCCESS, "commit w%d isolation %d rc %d, disjoint keys never conflict",
              w->id, (int)w->isolation, rc);
@@ -445,26 +491,28 @@ static void *fc_worker(void *arg)
 
 /* after the workers join, check the committed set once more from the main thread: every model key
  * reads back with its value, and the whole-cf scan holds only keys some worker committed, catching
- * a race that left a phantom or lost a committed key */
-static void fc_verify_final(fc_worker_t *workers, int n, tidesdb_t *db, tidesdb_column_family_t *cf)
+ * a race that left a phantom or lost a committed key. phase names the check in a failure, since it
+ * runs both before the close and after the reopen */
+static void fc_verify_final(fc_worker_t *workers, int n, tidesdb_t *db, tidesdb_column_family_t *cf,
+                            const char *phase)
 {
     tidesdb_txn_t *t = NULL;
-    FC_CHECK(tidesdb_txn_begin(db, &t) == TDB_SUCCESS, "final txn begin");
+    FC_CHECK(tidesdb_txn_begin(db, &t) == TDB_SUCCESS, "%s txn begin", phase);
 
     for (int w = 0; w < n; w++)
     {
         fuzz_model_kv_t *mk = NULL;
         size_t mn = 0;
-        FC_CHECK(fuzz_model_scan(workers[w].model, FC_CF, &mk, &mn), "final model scan");
+        FC_CHECK(fuzz_model_scan(workers[w].model, FC_CF, &mk, &mn), "%s model scan", phase);
         for (size_t i = 0; i < mn; i++)
         {
             uint8_t *dv = NULL;
             size_t dvl = 0;
-            FC_CHECK(fc_db_get(t, cf, mk[i].key, mk[i].klen, &dv, &dvl),
-                     "final lost key w%d key=%.*s", w, (int)mk[i].klen, (const char *)mk[i].key);
+            FC_CHECK(fc_db_get(t, cf, mk[i].key, mk[i].klen, &dv, &dvl), "%s lost key w%d key=%.*s",
+                     phase, w, (int)mk[i].klen, (const char *)mk[i].key);
             FC_CHECK(fuzz_value_eq(dv, dvl, mk[i].val, mk[i].vlen),
-                     "final value w%d key=%.*s model_vlen=%zu model_v0=%u db_vlen=%zu db_v0=%u", w,
-                     (int)mk[i].klen, (const char *)mk[i].key, mk[i].vlen,
+                     "%s value w%d key=%.*s model_vlen=%zu model_v0=%u db_vlen=%zu db_v0=%u", phase,
+                     w, (int)mk[i].klen, (const char *)mk[i].key, mk[i].vlen,
                      mk[i].vlen ? mk[i].val[0] : 0u, dvl, dvl ? dv[0] : 0u);
             free(dv);
         }
@@ -472,20 +520,21 @@ static void fc_verify_final(fc_worker_t *workers, int n, tidesdb_t *db, tidesdb_
     }
 
     tidesdb_iter_t *it = NULL;
-    FC_CHECK(tidesdb_iter_new(t, cf, &it) == TDB_SUCCESS, "final iter");
+    FC_CHECK(tidesdb_iter_new(t, cf, &it) == TDB_SUCCESS, "%s iter", phase);
     (void)tidesdb_iter_seek_to_first(it);
     while (tidesdb_iter_valid(it))
     {
         uint8_t *k = NULL, *v = NULL;
         size_t kl = 0, vl = 0;
-        FC_CHECK(tidesdb_iter_key_value(it, &k, &kl, &v, &vl) == TDB_SUCCESS, "final iter read");
+        FC_CHECK(tidesdb_iter_key_value(it, &k, &kl, &v, &vl) == TDB_SUCCESS, "%s iter read",
+                 phase);
         const int owner = kl > 0 ? (int)k[0] - 'a' : -1;
-        FC_CHECK(owner >= 0 && owner < n, "final phantom key owner=%d", owner);
+        FC_CHECK(owner >= 0 && owner < n, "%s phantom key owner=%d", phase, owner);
         const uint8_t *mv = NULL;
         size_t mvl = 0;
-        FC_CHECK(fuzz_model_get(workers[owner].model, FC_CF, k, kl, &mv, &mvl),
-                 "final phantom key");
-        FC_CHECK(fuzz_value_eq(v, vl, mv, mvl), "final phantom value w%d", owner);
+        FC_CHECK(fuzz_model_get(workers[owner].model, FC_CF, k, kl, &mv, &mvl), "%s phantom key",
+                 phase);
+        FC_CHECK(fuzz_value_eq(v, vl, mv, mvl), "%s phantom value w%d", phase, owner);
         free(k);
         free(v);
         (void)tidesdb_iter_next(it);
@@ -503,7 +552,7 @@ static void fc_run(uint64_t seed, const char *dir)
     tidesdb_config_t cfg = tidesdb_default_config();
     cfg.db_path = (char *)dir;
     cfg.memtable_write_buffer_size = FC_WRITE_BUFFER;
-    cfg.memtable_sync_mode = TDB_SYNC_NONE;
+    cfg.memtable_sync_mode = fc_sync_mode(seed);
     tidesdb_t *db = NULL;
     FC_CHECK(tidesdb_open(&cfg, &db) == TDB_SUCCESS, "open");
     tidesdb_column_family_config_t cc = tidesdb_default_column_family_config();
@@ -524,16 +573,25 @@ static void fc_run(uint64_t seed, const char *dir)
         workers[i].id = i;
         workers[i].nops = FC_OPS_PER_WORKER;
         workers[i].isolation = fc_isolations[i % FC_ISOLATION_COUNT];
+        workers[i].prepared = 0;
     }
 
     for (int i = 0; i < FC_WORKERS; i++)
         FC_CHECK(pthread_create(&threads[i], NULL, fc_worker, &workers[i]) == 0, "thread create");
     for (int i = 0; i < FC_WORKERS; i++) pthread_join(threads[i], NULL);
 
-    fc_verify_final(workers, FC_WORKERS, db, cf);
+    fc_verify_final(workers, FC_WORKERS, db, cf, "final");
+
+    /* a clean close keeps every acknowledged commit, so the reopened database holds the same set */
+    FC_CHECK(tidesdb_close(db) == TDB_SUCCESS, "close");
+    db = NULL;
+    FC_CHECK(tidesdb_open(&cfg, &db) == TDB_SUCCESS, "reopen");
+    cf = tidesdb_get_column_family(db, FC_CF);
+    FC_CHECK(cf != NULL, "reopen cf");
+    fc_verify_final(workers, FC_WORKERS, db, cf, "reopened");
 
     for (int i = 0; i < FC_WORKERS; i++) fuzz_model_free(workers[i].model);
-    (void)tidesdb_close(db);
+    FC_CHECK(tidesdb_close(db) == TDB_SUCCESS, "close after reopen");
     (void)remove_directory(dir);
 }
 

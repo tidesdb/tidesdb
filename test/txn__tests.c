@@ -476,6 +476,10 @@ typedef struct
     int racer_rc;                      /* what the racer's prepare returned */
     _Atomic(int) *hold;                /* when set, an append waits here until it reads zero */
     _Atomic(int) entered;              /* set once an append is waiting on hold */
+    char place;            /* stands in for the memtable an append that takes a hold went to */
+    int holds_taken;       /* appends that handed back a hold */
+    int holds_applied;     /* applies handed a hold, each of which releases it */
+    void *last_apply_held; /* the hold the last apply was handed */
 } mockbe;
 
 static tdb_txn_backend_t mkbackend(mockbe *m);
@@ -488,7 +492,7 @@ static int mb_bp(void *ctx, uint32_t cf_index)
     m->bp_calls++;
     return m->fail_bp || m->bp_calls == m->fail_bp_call ? -1 : 0;
 }
-static int mb_wal(void *ctx, const uint8_t *batch, size_t size)
+static int mb_wal(void *ctx, const uint8_t *batch, size_t size, void **held)
 {
     mockbe *m = (mockbe *)ctx;
     m->wal_calls++;
@@ -510,13 +514,20 @@ static int mb_wal(void *ctx, const uint8_t *batch, size_t size)
         m->racer_rc = tdb_txn_prepare(racer, &racer_be, m->racer_src, 1, xid, sizeof(xid));
         if (m->racer_rc == TDB_SUCCESS) (void)tdb_txn_rollback_prepared(racer, &racer_be);
     }
+    if (held)
+    {
+        *held = m->fail_wal ? NULL : &m->place;
+        if (!m->fail_wal) m->holds_taken++;
+    }
     return m->fail_wal ? -1 : 0;
 }
-static int mb_apply(void *ctx, const tidesdb_wal_entry_t *entries, int count)
+static int mb_apply(void *ctx, void *held, const tidesdb_wal_entry_t *entries, int count)
 {
     mockbe *m = (mockbe *)ctx;
     m->apply_calls++;
     m->last_apply_count = count;
+    m->last_apply_held = held;
+    if (held) m->holds_applied++;
     /* the version becomes readable at its sequence the moment it is applied, as in the memtable,
      * and a peer begun now stands exactly where a reader racing the apply would */
     for (int i = 0; i < count; i++)
@@ -539,6 +550,78 @@ static tdb_txn_backend_t mkbackend(mockbe *m)
     tdb_txn_backend_t b = {
         .backpressure = mb_bp, .wal_append = mb_wal, .apply = mb_apply, .ctx = m};
     return b;
+}
+
+/* a commit applies into the place its WAL record went, handed from the append to the apply, so a
+ * rotation between the two cannot move the entries to a memtable whose log never had them. the
+ * hold is taken once and handed to the apply once, which releases it */
+void test_txn_commit_applies_where_its_record_went(void)
+{
+    tidesdb_mvcc_t *clock = tidesdb_mvcc_create();
+    mockbe be_m = {0};
+    tdb_txn_backend_t be = mkbackend(&be_m);
+
+    tdb_txn_t *t = tdb_txn_begin(clock, TDB_ISOLATION_READ_COMMITTED, NULL, 0, NULL);
+    put(t, 0, "k", "v");
+    ASSERT_EQ(tdb_txn_commit(t, &be, NULL, 0), TDB_SUCCESS);
+    ASSERT_EQ(be_m.holds_taken, 1);
+    ASSERT_EQ(be_m.holds_applied, 1);
+    ASSERT_TRUE(be_m.last_apply_held == &be_m.place);
+
+    tdb_txn_free(t);
+    tidesdb_mvcc_destroy(clock);
+}
+
+/* a failed apply is still handed the hold, so it is released, and the abort record appended after
+ * it takes none since nothing is applied from it */
+void test_txn_commit_failed_apply_still_releases_its_hold(void)
+{
+    tidesdb_mvcc_t *clock = tidesdb_mvcc_create();
+    mockbe be_m = {0};
+    be_m.fail_apply = 1;
+    tdb_txn_backend_t be = mkbackend(&be_m);
+
+    tdb_txn_t *t = tdb_txn_begin(clock, TDB_ISOLATION_READ_COMMITTED, NULL, 0, NULL);
+    put(t, 0, "k", "v");
+    ASSERT_EQ(tdb_txn_commit(t, &be, NULL, 0), TDB_ERR_IO);
+    ASSERT_EQ(be_m.wal_calls, 2);
+    ASSERT_EQ(be_m.last_wal_kind, TDB_WAL_KIND_ABORT_SEQ);
+    ASSERT_EQ(be_m.holds_taken, 1);
+    ASSERT_EQ(be_m.holds_applied, 1);
+    ASSERT_TRUE(be_m.last_apply_held == &be_m.place);
+
+    tdb_txn_free(t);
+    tidesdb_mvcc_destroy(clock);
+}
+
+/* a prepare's record is never applied, so it takes no hold, and phase two applies where its COMMIT
+ * record went, the record that carries the batch */
+void test_txn_commit_prepared_applies_where_its_record_went(void)
+{
+    tidesdb_mvcc_t *clock = tidesdb_mvcc_create();
+    mockbe be_m = {0};
+    tdb_txn_backend_t be = mkbackend(&be_m);
+    const uint8_t xid[] = {'h'};
+
+    tdb_txn_t *p = tdb_txn_begin(clock, TDB_ISOLATION_READ_COMMITTED, NULL, 0, NULL);
+    put(p, 0, "k", "v");
+    ASSERT_EQ(tdb_txn_prepare(p, &be, NULL, 0, xid, sizeof(xid)), TDB_SUCCESS);
+    ASSERT_EQ(be_m.holds_taken, 0);
+    ASSERT_EQ(tdb_txn_commit_prepared(p, &be), TDB_SUCCESS);
+    ASSERT_EQ(be_m.last_wal_kind, TDB_WAL_KIND_COMMIT);
+    ASSERT_EQ(be_m.holds_taken, 1);
+    ASSERT_EQ(be_m.holds_applied, 1);
+    ASSERT_TRUE(be_m.last_apply_held == &be_m.place);
+
+    tdb_txn_t *r = tdb_txn_begin(clock, TDB_ISOLATION_READ_COMMITTED, NULL, 0, NULL);
+    put(r, 0, "j", "w");
+    ASSERT_EQ(tdb_txn_prepare(r, &be, NULL, 0, xid, sizeof(xid)), TDB_SUCCESS);
+    ASSERT_EQ(tdb_txn_rollback_prepared(r, &be), TDB_SUCCESS);
+    ASSERT_EQ(be_m.holds_taken, 1);
+
+    tdb_txn_free(r);
+    tdb_txn_free(p);
+    tidesdb_mvcc_destroy(clock);
 }
 
 /* a transaction that begins while another commit is applying sees nothing of that commit. its
@@ -1833,6 +1916,9 @@ int main(int argc, char **argv)
     RUN_TEST(test_txn_write_scan_conflict, tests_passed);
     RUN_TEST(test_txn_commit, tests_passed);
     RUN_TEST(test_txn_begun_during_an_apply_sees_nothing_of_it, tests_passed);
+    RUN_TEST(test_txn_commit_applies_where_its_record_went, tests_passed);
+    RUN_TEST(test_txn_commit_failed_apply_still_releases_its_hold, tests_passed);
+    RUN_TEST(test_txn_commit_prepared_applies_where_its_record_went, tests_passed);
     RUN_TEST(test_txn_failed_commit_leaves_the_watermark_advancing, tests_passed);
     RUN_TEST(test_txn_prepared_sequence_does_not_hold_the_watermark, tests_passed);
     RUN_TEST(test_txn_commit_paces_first_seen_families, tests_passed);
